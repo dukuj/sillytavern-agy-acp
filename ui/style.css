@@ -1,0 +1,340 @@
+/* AGY ACP 前端额度条与扩展控制台样式（自适应酒馆深色/自定义主题与移动端） */
+
+.agy-acp-panel {
+  margin-bottom: 8px;
+}
+
+.agy-acp-header-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.agy-acp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.5;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.agy-acp-badge.ok {
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.4);
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.agy-acp-badge.off {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(239, 68, 68, 0.14);
+}
+
+.agy-acp-badge.tier {
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.4);
+  background: rgba(59, 130, 246, 0.14);
+}
+
+.agy-acp-section {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+  background: rgba(0, 0, 0, 0.18);
+}
+
+.agy-acp-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.agy-acp-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  opacity: 0.95;
+}
+
+.agy-acp-muted {
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.agy-acp-quota-group {
+  margin-bottom: 10px;
+}
+
+.agy-acp-quota-group:last-child {
+  margin-bottom: 0;
+}
+
+.agy-acp-group-name {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.agy-acp-bucket {
+  margin-bottom: 6px;
+}
+
+.agy-acp-bucket:last-child {
+  margin-bottom: 0;
+}
+
+.agy-acp-bucket-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  margin-bottom: 3px;
+  gap: 8px;
+}
+
+.agy-acp-bar-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.agy-acp-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.agy-acp-bar-fill.high {
+  background: linear-gradient(90deg, #10b981, #34d399);
+}
+
+.agy-acp-bar-fill.mid {
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+}
+
+.agy-acp-bar-fill.low {
+  background: linear-gradient(90deg, #dc2626, #f87171);
+}
+
+.agy-acp-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.agy-acp-stat-card {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.agy-acp-stat-label {
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.agy-acp-stat-val {
+  font-size: 13px;
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+.agy-acp-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agy-acp-session-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+}
+
+.agy-acp-session-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.agy-acp-session-id {
+  font-family: monospace;
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.agy-acp-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.agy-acp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  transition: background 0.15s ease;
+}
+
+.agy-acp-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.agy-acp-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.agy-acp-btn.primary {
+  border-color: rgba(59, 130, 246, 0.5);
+  background: rgba(59, 130, 246, 0.22);
+}
+
+.agy-acp-btn.danger {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.18);
+}
+
+.agy-acp-config-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.agy-acp-config-row input[type="number"] {
+  width: 84px;
+  padding: 3px 6px;
+  text-align: center;
+}
+
+/* 聊天栏上方轻量额度条 */
+#agy-acp-chat-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin: 0 auto 5px auto;
+  padding: 4px 10px;
+  max-width: 100%;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(6px);
+  color: #e5e7eb;
+}
+
+#agy-acp-chat-bar.hidden {
+  display: none !important;
+}
+
+.agy-acp-bar-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.agy-acp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  background: #6b7280;
+}
+
+.agy-acp-dot.ok {
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.7);
+}
+
+.agy-acp-dot.off {
+  background: #f87171;
+}
+
+.agy-acp-pill-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.agy-acp-pct-high {
+  color: #6ee7b7;
+  font-weight: 600;
+}
+
+.agy-acp-pct-mid {
+  color: #fcd34d;
+  font-weight: 600;
+}
+
+.agy-acp-pct-low {
+  color: #fca5a5;
+  font-weight: 600;
+}
+
+.agy-acp-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agy-acp-icon-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.78;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.agy-acp-icon-btn:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.agy-acp-spin {
+  animation: agyAcpSpin 1s linear infinite;
+}
+
+@keyframes agyAcpSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}

@@ -1,4 +1,4 @@
-// ACP JSON-RPC 2.0（NDJSON）客户端：管理 agy 子进程生命周期、握手、建会话、发轮次与工具权限拒绝
+// ACP JSON-RPC 2.0（NDJSON）客户端：管理 agy 子进程生命周期、握手、建会话、发轮次、工具权限拒绝与官方额度查询
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -176,7 +176,122 @@ export async function fetchAgyModels(agyPath = DEFAULT_AGY_PATH, log = () => {})
 }
 
 /**
- * Windows 下使用 `taskkill /PID <pid> /T /F` 彻底杀死 `agy acp` 及其 worker 子进程树。
+ * 通过官方 CLI `agy --print /usage --output-format json` 获取当前账号实时剩余额度（零 Token 消耗，不读取任何凭据文件）。
+ * @param {string} agyPath
+ * @param {(level: string, event: string, meta?: object) => void} [log]
+ */
+export async function fetchAgyQuota(agyPath = DEFAULT_AGY_PATH, log = () => {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    let child;
+    try {
+      child = spawn(agyPath, ['--print', '/usage', '--output-format', 'json'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      log('WARN', 'quota_fetch_spawn_failed', { error: err.message });
+      finish({ ok: false, error: err.message, fetchedAt: new Date().toISOString(), groups: [] });
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      if (settled) return;
+      log('WARN', 'quota_fetch_timeout', { timeoutMs: 25000 });
+      finish({ ok: false, error: 'Querying agy /usage timed out', fetchedAt: new Date().toISOString(), groups: [] });
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }, 25_000);
+    timer.unref?.();
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      if (settled) return;
+      log('WARN', 'quota_fetch_error', { error: err.message });
+      finish({ ok: false, error: err.message, fetchedAt: new Date().toISOString(), groups: [] });
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (settled) return;
+
+      const startIdx = stdout.indexOf('{');
+      const endIdx = stdout.lastIndexOf('}');
+      if (code !== 0 || startIdx < 0 || endIdx <= startIdx) {
+        const errMsg = stderr.trim().slice(0, 200) || `agy /usage exited with code ${code}`;
+        log('WARN', 'quota_fetch_failed', { code, error: errMsg });
+        finish({ ok: false, error: errMsg, fetchedAt: new Date().toISOString(), groups: [] });
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(stdout.slice(startIdx, endIdx + 1));
+        const rawGroups = Array.isArray(parsed?.command?.data?.groups)
+          ? parsed.command.data.groups
+          : [];
+        const groups = rawGroups.map((group) => ({
+          name: String(group?.name || 'Unknown'),
+          description: String(group?.description || ''),
+          buckets: Array.isArray(group?.buckets)
+            ? group.buckets.map((b) => {
+                const frac =
+                  typeof b?.remaining_fraction === 'number' && Number.isFinite(b.remaining_fraction)
+                    ? Math.max(0, Math.min(1, b.remaining_fraction))
+                    : null;
+                const resetTime =
+                  typeof b?.reset_time === 'string' && !b.reset_time.startsWith('1970-01-01')
+                    ? b.reset_time
+                    : null;
+                return {
+                  id: String(b?.id || ''),
+                  name: String(b?.name || ''),
+                  window: String(b?.window || ''),
+                  description: String(b?.description || ''),
+                  remainingFraction: frac,
+                  remainingPercent: frac === null ? null : Math.round(frac * 1000) / 10,
+                  resetTime,
+                };
+              })
+            : [],
+        }));
+
+        log('INFO', 'quota_loaded', { groups: groups.length });
+        finish({
+          ok: true,
+          fetchedAt: new Date().toISOString(),
+          description: String(parsed?.command?.data?.description || ''),
+          groups,
+        });
+      } catch (err) {
+        log('WARN', 'quota_parse_failed', { error: err.message });
+        finish({ ok: false, error: `Failed to parse quota JSON: ${err.message}`, fetchedAt: new Date().toISOString(), groups: [] });
+      }
+    });
+  });
+}
+
+/**
+ * Windows 下使用 `taskkill /PID <pid> /T /F`（Linux/macOS 使用 `pkill -P`）彻底杀死 `agy acp` 及其 worker 子进程树。
  * @param {import('node:child_process').ChildProcess | null} child
  * @returns {Promise<void>}
  */
@@ -215,7 +330,6 @@ export async function killProcessTree(child) {
       });
     });
   } else {
-    // Linux / macOS 下先清理该进程派生的 worker 子进程
     await new Promise((resolve) => {
       let killer;
       try {
@@ -277,6 +391,7 @@ export class AcpClient extends EventEmitter {
     this.supportsSystemPromptAppend = false;
     this.availableModels = [];
     this.contextWindow = null;
+    this.tier = null;
     this.closed = false;
     this.closing = false;
   }
@@ -418,12 +533,20 @@ export class AcpClient extends EventEmitter {
     this.availableModels = Array.isArray(result.models?.availableModels)
       ? result.models.availableModels
       : [];
+    const tierObj = result?._meta?.antigravity?.tier;
+    if (tierObj && typeof tierObj === 'object') {
+      this.tier = {
+        id: String(tierObj.id || ''),
+        name: String(tierObj.name || ''),
+      };
+    }
 
     this.log('INFO', 'acp_session_created', {
       chatKey: this.chatKey,
       sessionId: this.sessionId,
       systemPromptChars: systemPrompt.length,
       supportsSystemPromptAppend: this.supportsSystemPromptAppend,
+      tier: this.tier?.name || null,
     });
 
     return result;
@@ -468,9 +591,10 @@ export class AcpClient extends EventEmitter {
    * @param {object} [options]
    * @param {(deltaText: string) => void} [options.onChunk]
    * @param {number} [options.timeoutMs]
+   * @param {boolean} [options.includeThoughts]
    * @param {AbortSignal} [options.signal]
    */
-  async prompt(userText, { onChunk, timeoutMs = 180_000, signal } = {}) {
+  async prompt(userText, { onChunk, timeoutMs = 300_000, includeThoughts, signal } = {}) {
     if (!this.sessionId) {
       throw new Error('ACP session is not initialized');
     }
@@ -478,7 +602,10 @@ export class AcpClient extends EventEmitter {
       throw new Error('ACP client subprocess is not alive');
     }
 
+    const emitThoughts = includeThoughts !== undefined ? Boolean(includeThoughts) : this.includeThoughts;
     let fullText = '';
+    let thoughtChars = 0;
+    let permissionDeniedCount = 0;
     let timedOut = false;
     let aborted = false;
     let streamingStopped = false;
@@ -492,11 +619,16 @@ export class AcpClient extends EventEmitter {
         }
       },
       onThoughtChunk: (delta) => {
-        if (!this.includeThoughts || streamingStopped || !delta) return;
+        if (!delta) return;
+        thoughtChars += delta.length;
+        if (!emitThoughts || streamingStopped) return;
         fullText += delta;
         if (typeof onChunk === 'function') {
           onChunk(delta);
         }
+      },
+      onPermissionDenied: () => {
+        permissionDeniedCount += 1;
       },
     };
 
@@ -548,7 +680,6 @@ export class AcpClient extends EventEmitter {
       const winner = await Promise.race([rpcPromise, timeoutPromise, abortPromise]);
 
       if (winner && winner.__interrupted) {
-        // 给 `session/cancel` 短暂收尾窗口，让底层会话保持干净可复用；若卡死则销毁该进程交由自愈重建
         const settled = await Promise.race([
           rpcPromise.then(() => true).catch(() => true),
           new Promise((r) => setTimeout(() => r(false), 4000)),
@@ -569,6 +700,8 @@ export class AcpClient extends EventEmitter {
           usage: null,
           timedOut,
           aborted,
+          permissionDeniedCount,
+          thoughtChars,
         };
       }
 
@@ -579,6 +712,8 @@ export class AcpClient extends EventEmitter {
         usage: winner?.usage || null,
         timedOut: false,
         aborted: false,
+        permissionDeniedCount,
+        thoughtChars,
       };
     } finally {
       if (turnTimer) clearTimeout(turnTimer);
@@ -663,7 +798,6 @@ export class AcpClient extends EventEmitter {
       !this.child.stdin.destroyed
     ) {
       try {
-        // 直接写帧避免被 closing 状态拦截
         const closeId = this.nextId++;
         await new Promise((resolve) => {
           const timer = setTimeout(() => {
@@ -783,7 +917,6 @@ export class AcpClient extends EventEmitter {
   #handleMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
 
-    // 1. 服务端对客户端请求的响应（含 id 且含 result 或 error）
     if (
       msg.id !== undefined &&
       msg.id !== null &&
@@ -803,13 +936,11 @@ export class AcpClient extends EventEmitter {
       return;
     }
 
-    // 2. 服务端发起的请求（含 id 和 method）：角色扮演场景一律拒绝所有工具与权限请求
     if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
       this.#handleServerRequest(msg);
       return;
     }
 
-    // 3. 服务端通知（无 id，含 method）
     if (typeof msg.method === 'string') {
       this.#handleNotification(msg);
     }
@@ -828,10 +959,11 @@ export class AcpClient extends EventEmitter {
             /reject|deny/i.test(String(opt.kind || opt.optionId || ''))),
       );
 
-      // ACP v1 RequestPermissionResponse 的拒绝语义：优先选 reject_once 选项，否则回 cancelled
       const outcome = rejectOpt?.optionId
         ? { outcome: 'selected', optionId: rejectOpt.optionId }
         : { outcome: 'cancelled' };
+
+      this.activeTurn?.onPermissionDenied?.();
 
       this.log('WARN', 'acp_permission_denied', {
         chatKey: this.chatKey,
@@ -853,6 +985,7 @@ export class AcpClient extends EventEmitter {
       return;
     }
 
+    this.activeTurn?.onPermissionDenied?.();
     this.log('WARN', 'acp_server_request_rejected', {
       chatKey: this.chatKey,
       sessionId: this.sessionId,
@@ -905,10 +1038,8 @@ export class AcpClient extends EventEmitter {
       case 'config_option_update':
       case 'available_commands_update':
       case 'session_info_update':
-        // 已知非正文通知，忽略
         break;
       default:
-        // 未知 sessionUpdate 类型静默忽略
         break;
     }
   }

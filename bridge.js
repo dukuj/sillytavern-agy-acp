@@ -1,8 +1,18 @@
-// OpenAI 兼容 HTTP 桥：监听 127.0.0.1:8770，提供 /v1/models 与流式/非流式 /v1/chat/completions
+// OpenAI 兼容 HTTP 桥：监听 127.0.0.1:8770，提供 SSE 10 秒心跳、单字符串输出封装 tool_calls 自动打包与楼层内报错展示
 import crypto from 'node:crypto';
 import http from 'node:http';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
+const PREFERRED_WRAPPER_NAMES = new Set([
+  'submit_story_output',
+  'izumi_content',
+  'submit_response',
+  'output_response',
+  'write_response',
+  'send_reply',
+  'deliver_reply',
+]);
+const PREFERRED_ARG_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
 
 function sendJson(res, statusCode, payload) {
   if (res.headersSent || res.writableEnded) return;
@@ -29,6 +39,10 @@ function sendOpenAiError(res, statusCode, message, type = 'invalid_request_error
 function writeSseFrame(res, dataObj) {
   if (res.writableEnded || res.destroyed) return;
   res.write(`data: ${JSON.stringify(dataObj)}\n\n`);
+}
+
+function escapeJsonStringFragment(text) {
+  return JSON.stringify(String(text)).slice(1, -1);
 }
 
 function readJsonBody(req) {
@@ -98,12 +112,91 @@ function isChatCompletionsRoute(pathname) {
 }
 
 /**
+ * 识别酒馆预设/扩展传入的单字符串输出封装型工具（如 submit_story_output({ response })、izumi_content({ content })）。
+ * 若匹配则返回 `{ toolName, argKey }`，让纯文本回复实时封装为标准 OpenAI `tool_calls` 避免空回。
+ * @param {any} body
+ * @returns {{ toolName: string, argKey: string } | null}
+ */
+export function detectOutputToolWrapper(body) {
+  const tools = Array.isArray(body?.tools) ? body.tools : [];
+  if (tools.length === 0) return null;
+
+  const pickSingleStringArg = (tool) => {
+    const fn = tool?.function;
+    if (!fn || typeof fn.name !== 'string' || !fn.name.trim()) return null;
+    const props = fn.parameters?.properties;
+    if (!props || typeof props !== 'object') return null;
+
+    const entries = Object.entries(props);
+    const stringKeys = entries
+      .filter(([, schema]) => schema && typeof schema === 'object' && schema.type === 'string')
+      .map(([k]) => k);
+
+    if (stringKeys.length === 0) return null;
+
+    const required = Array.isArray(fn.parameters?.required) ? fn.parameters.required : [];
+    const requiredStringKeys = required.filter((k) => stringKeys.includes(k));
+
+    if (entries.length === 1 && stringKeys.length === 1) {
+      return { toolName: fn.name, argKey: stringKeys[0] };
+    }
+    if (requiredStringKeys.length === 1) {
+      return { toolName: fn.name, argKey: requiredStringKeys[0] };
+    }
+    for (const pref of PREFERRED_ARG_KEYS) {
+      if (stringKeys.includes(pref) && PREFERRED_WRAPPER_NAMES.has(fn.name)) {
+        return { toolName: fn.name, argKey: pref };
+      }
+    }
+    return null;
+  };
+
+  // 1. 优先尊重显式 tool_choice 指定的函数
+  const forcedName =
+    body?.tool_choice && typeof body.tool_choice === 'object'
+      ? body.tool_choice.function?.name
+      : null;
+  if (typeof forcedName === 'string' && forcedName) {
+    const matched = tools.find((t) => t?.function?.name === forcedName);
+    if (matched) {
+      return pickSingleStringArg(matched);
+    }
+  }
+
+  // 2. 单工具且为单字符串输出封装函数
+  if (tools.length === 1) {
+    return pickSingleStringArg(tools[0]);
+  }
+
+  // 3. 多工具列表中包含已知输出封装工具
+  for (const tool of tools) {
+    if (PREFERRED_WRAPPER_NAMES.has(tool?.function?.name)) {
+      const picked = pickSingleStringArg(tool);
+      if (picked) return picked;
+    }
+  }
+
+  return null;
+}
+
+function buildEmptyReplyNotice(result) {
+  if (result.permissionDeniedCount > 0) {
+    return `[AGY ACP 提示] 本轮模型尝试调用内置工具（已被安全策略拦截 ${result.permissionDeniedCount} 次）且未输出正文。如在酒馆开启了「函数调用（Function Calling）」，请先关闭后重试。`;
+  }
+  if (result.thoughtChars > 0) {
+    return '[AGY ACP 提示] 本轮模型仅输出了思考过程而未输出正文，导致内容为空。可尝试重生成，或在 AGY ACP 面板中开启思考流排查。';
+  }
+  return '';
+}
+
+/**
  * 创建仅绑定回环地址的 OpenAI 兼容 HTTP 桥服务器。
  * @param {object} options
  * @param {string} [options.host]
  * @param {number} [options.port]
  * @param {import('./sessions.js').SessionPool} options.sessionPool
  * @param {() => string[]} options.getModels
+ * @param {() => { inlineErrors: boolean, heartbeatMs: number }} [options.getRuntimeOptions]
  * @param {(level: string, event: string, meta?: object) => void} [options.log]
  */
 export function createBridgeServer({
@@ -111,6 +204,7 @@ export function createBridgeServer({
   port = 8770,
   sessionPool,
   getModels,
+  getRuntimeOptions = () => ({ inlineErrors: true, heartbeatMs: 10_000 }),
   log = () => {},
 }) {
   if (host !== '127.0.0.1' && host !== 'localhost') {
@@ -156,7 +250,7 @@ export function createBridgeServer({
     }
 
     if (method === 'POST' && isChatCompletionsRoute(pathname)) {
-      await handleChatCompletions(req, res, { sessionPool, log });
+      await handleChatCompletions(req, res, { sessionPool, getRuntimeOptions, log });
       return;
     }
 
@@ -206,7 +300,7 @@ export function createBridgeServer({
   };
 }
 
-async function handleChatCompletions(req, res, { sessionPool, log }) {
+async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions, log }) {
   let body;
   try {
     body = await readJsonBody(req);
@@ -227,8 +321,20 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
   const stream = Boolean(body.stream);
   const completionId = `chatcmpl-${crypto.randomBytes(12).toString('hex')}`;
   const created = Math.floor(Date.now() / 1000);
+  const toolWrapper = detectOutputToolWrapper(body);
+  const toolCallId = toolWrapper ? `call_${crypto.randomBytes(10).toString('hex')}` : null;
+  const runtimeOptions = getRuntimeOptions();
+  const inlineErrors = runtimeOptions?.inlineErrors !== false;
+  const heartbeatMs = Math.max(5000, Number(runtimeOptions?.heartbeatMs || 10_000));
 
-  // 注意：Node HTTP 中 req.on('close') 在读完请求体后即触发，必须监听 res.on('close') 且判断 !res.writableEnded
+  if (Array.isArray(body?.tools) && body.tools.length > 0 && !toolWrapper) {
+    log('WARN', 'bridge_non_wrapper_tools_ignored', {
+      model,
+      toolCount: body.tools.length,
+    });
+  }
+
+  // 监听 res.on('close') 且检查 !res.writableEnded，避免 Node 读完请求体即误触中止
   const abortController = new AbortController();
   res.on('close', () => {
     if (!res.writableEnded) {
@@ -238,7 +344,10 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
 
   if (stream) {
     let sseStarted = false;
-    const ensureSseHeaderAndRole = () => {
+    let toolArgsOpened = false;
+    let emittedTextChars = 0;
+
+    const ensureSseOpen = () => {
       if (sseStarted || res.writableEnded || res.destroyed) return;
       sseStarted = true;
       res.writeHead(200, {
@@ -247,45 +356,140 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
         'Connection': 'keep-alive',
         'X-Accel-Buffering': 'no',
       });
-      writeSseFrame(res, {
-        id: completionId,
-        object: 'chat.completion.chunk',
-        created,
-        model,
-        choices: [
-          {
-            index: 0,
-            delta: { role: 'assistant', content: '' },
-            finish_reason: null,
-          },
-        ],
-      });
+
+      if (toolWrapper) {
+        toolArgsOpened = true;
+        writeSseFrame(res, {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: toolCallId,
+                    type: 'function',
+                    function: {
+                      name: toolWrapper.toolName,
+                      arguments: `{"${escapeJsonStringFragment(toolWrapper.argKey)}":"`,
+                    },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        });
+      } else {
+        writeSseFrame(res, {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: '' },
+              finish_reason: null,
+            },
+          ],
+        });
+      }
     };
+
+    const emitTextDelta = (deltaText) => {
+      if (!deltaText || abortController.signal.aborted || res.writableEnded || res.destroyed) return;
+      ensureSseOpen();
+      emittedTextChars += deltaText.length;
+
+      if (toolWrapper) {
+        writeSseFrame(res, {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    function: {
+                      arguments: escapeJsonStringFragment(deltaText),
+                    },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        });
+      } else {
+        writeSseFrame(res, {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: { content: deltaText },
+              finish_reason: null,
+            },
+          ],
+        });
+      }
+    };
+
+    // 立即建立 SSE 并启动 10 秒空内容心跳包，防止冷启动/长思考穿透反代或 Cloudflare Tunnel 100s 超时断连
+    ensureSseOpen();
+    const heartbeatTimer = setInterval(() => {
+      if (abortController.signal.aborted || res.writableEnded || res.destroyed) return;
+      if (toolWrapper) {
+        writeSseFrame(res, {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: { tool_calls: [{ index: 0, function: { arguments: '' } }] },
+              finish_reason: null,
+            },
+          ],
+        });
+      } else {
+        writeSseFrame(res, {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: { content: '' },
+              finish_reason: null,
+            },
+          ],
+        });
+      }
+    }, heartbeatMs);
 
     try {
       const result = await sessionPool.runChatTurn({
         messages,
         model,
         signal: abortController.signal,
-        onStart: () => {
-          ensureSseHeaderAndRole();
-        },
         onChunk: (deltaText) => {
-          if (abortController.signal.aborted) return;
-          ensureSseHeaderAndRole();
-          writeSseFrame(res, {
-            id: completionId,
-            object: 'chat.completion.chunk',
-            created,
-            model,
-            choices: [
-              {
-                index: 0,
-                delta: { content: deltaText },
-                finish_reason: null,
-              },
-            ],
-          });
+          emitTextDelta(deltaText);
         },
       });
 
@@ -293,7 +497,31 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
         return;
       }
 
-      ensureSseHeaderAndRole();
+      if (emittedTextChars === 0 && inlineErrors) {
+        const notice = buildEmptyReplyNotice(result);
+        if (notice) {
+          emitTextDelta(notice);
+        }
+      }
+
+      if (toolWrapper && toolArgsOpened) {
+        writeSseFrame(res, {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [{ index: 0, function: { arguments: '"}' } }],
+              },
+              finish_reason: null,
+            },
+          ],
+        });
+      }
+
       writeSseFrame(res, {
         id: completionId,
         object: 'chat.completion.chunk',
@@ -303,7 +531,7 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
           {
             index: 0,
             delta: {},
-            finish_reason: result.finishReason || 'stop',
+            finish_reason: toolWrapper ? 'tool_calls' : (result.finishReason || 'stop'),
           },
         ],
       });
@@ -314,8 +542,38 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
       if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
         return;
       }
-      if (!sseStarted && !res.headersSent) {
-        sendOpenAiError(res, 502, `AGY ACP error: ${err.message}`, 'server_error');
+      if (inlineErrors) {
+        emitTextDelta(`\n\n[AGY ACP 错误] ${err.message}`);
+        if (toolWrapper && toolArgsOpened) {
+          writeSseFrame(res, {
+            id: completionId,
+            object: 'chat.completion.chunk',
+            created,
+            model,
+            choices: [
+              {
+                index: 0,
+                delta: { tool_calls: [{ index: 0, function: { arguments: '"}' } }] },
+                finish_reason: null,
+              },
+            ],
+          });
+        }
+        writeSseFrame(res, {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: {},
+              finish_reason: toolWrapper ? 'tool_calls' : 'stop',
+            },
+          ],
+        });
+        res.write('data: [DONE]\n\n');
+        res.end();
       } else {
         writeSseFrame(res, {
           error: {
@@ -326,6 +584,8 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
         res.write('data: [DONE]\n\n');
         res.end();
       }
+    } finally {
+      clearInterval(heartbeatTimer);
     }
     return;
   }
@@ -342,9 +602,35 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
       return;
     }
 
+    let finalText = result.text;
+    if (!finalText.trim() && inlineErrors) {
+      const notice = buildEmptyReplyNotice(result);
+      if (notice) finalText = notice;
+    }
+
     const promptTokens = result.usage?.inputTokens ?? 0;
     const completionTokens = result.usage?.outputTokens ?? 0;
     const totalTokens = result.usage?.totalTokens ?? promptTokens + completionTokens;
+
+    const message = toolWrapper
+      ? {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            {
+              id: toolCallId,
+              type: 'function',
+              function: {
+                name: toolWrapper.toolName,
+                arguments: JSON.stringify({ [toolWrapper.argKey]: finalText }),
+              },
+            },
+          ],
+        }
+      : {
+          role: 'assistant',
+          content: finalText,
+        };
 
     sendJson(res, 200, {
       id: completionId,
@@ -354,11 +640,8 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
       choices: [
         {
           index: 0,
-          message: {
-            role: 'assistant',
-            content: result.text,
-          },
-          finish_reason: result.finishReason || 'stop',
+          message,
+          finish_reason: toolWrapper ? 'tool_calls' : (result.finishReason || 'stop'),
         },
       ],
       usage: {
@@ -369,8 +652,51 @@ async function handleChatCompletions(req, res, { sessionPool, log }) {
     });
   } catch (err) {
     log('ERROR', 'bridge_nonstream_error', { model, error: err.message });
-    if (!abortController.signal.aborted && !res.headersSent) {
-      sendOpenAiError(res, 502, `AGY ACP error: ${err.message}`, 'server_error');
+    if (abortController.signal.aborted || res.headersSent) return;
+
+    if (inlineErrors) {
+      const errText = `[AGY ACP 错误] ${err.message}`;
+      const message = toolWrapper
+        ? {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: toolCallId,
+                type: 'function',
+                function: {
+                  name: toolWrapper.toolName,
+                  arguments: JSON.stringify({ [toolWrapper.argKey]: errText }),
+                },
+              },
+            ],
+          }
+        : {
+            role: 'assistant',
+            content: errText,
+          };
+
+      sendJson(res, 200, {
+        id: completionId,
+        object: 'chat.completion',
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            message,
+            finish_reason: toolWrapper ? 'tool_calls' : 'stop',
+          },
+        ],
+        usage: {
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          total_tokens: 0,
+        },
+      });
+      return;
     }
+
+    sendOpenAiError(res, 502, `AGY ACP error: ${err.message}`, 'server_error');
   }
 }

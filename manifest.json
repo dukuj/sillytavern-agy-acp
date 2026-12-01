@@ -1,0 +1,12 @@
+{
+  "display_name": "AGY ACP 额度与控制台",
+  "loading_order": 500,
+  "requires": [],
+  "optional": [],
+  "js": "ui/index.js",
+  "css": "ui/style.css",
+  "author": "isomerpoi",
+  "version": "1.1.0",
+  "homePage": "https://github.com/isomerpoi/sillytavern-agy-acp",
+  "auto_update": true
+}
