@@ -1,0 +1,6 @@
+agy-acp.log
+workspaces/
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
