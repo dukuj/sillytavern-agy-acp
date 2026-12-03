@@ -1,5 +1,6 @@
 // ACP 会话池：死保会话缓存防深度注入误杀、段落级去重世界书增量注入、同预设切卡隔离与耗额异常诊断
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { AcpClient, DEFAULT_AGY_PATH } from './acp.js';
@@ -389,10 +390,57 @@ export function analyzeMessages(messages) {
     userRemoteMediaCount: targetMedia.remoteUrlCount,
     lastPriorAssistantHash,
     systemSegments,
+    priorDialogueParts,
     systemPrompt,
     priorUserHashes,
     isSingleMergedUserMessage,
   };
+}
+
+/**
+ * 将酒馆的设定、历史记录与当轮输入物化为只读虚拟工作区文件，
+ * 供 agy 在安全沙箱内通过只读工具（ls/cat/read_text_file）无缝查阅而不出戏。
+ * @param {string} cwd
+ * @param {ReturnType<typeof analyzeMessages>} analyzed
+ */
+export function syncVirtualWorkspace(cwd, analyzed) {
+  if (!cwd || !analyzed) return;
+  try {
+    fs.mkdirSync(cwd, { recursive: true });
+
+    const readmeContent = [
+      '# Story & Chat Context Workspace (Read-Only)',
+      '',
+      'This workspace contains the current SillyTavern conversation context as read-only Markdown files:',
+      '- `world_info.md`: System instructions, character cards, presets, worldbook entries, and formatting/CoT rules.',
+      '- `chat_history.md`: Prior conversation turns and context history.',
+      '- `latest_prompt.md`: The latest user message to respond to.',
+      '',
+      'Rules:',
+      '1. All files are strictly read-only. Do NOT modify, create, or delete files.',
+      '2. Respond directly in plain text following all formatting and reasoning instructions in `world_info.md`.',
+      '',
+    ].join('\n');
+
+    fs.writeFileSync(path.join(cwd, 'README.md'), readmeContent, 'utf8');
+    fs.writeFileSync(
+      path.join(cwd, 'world_info.md'),
+      (analyzed.systemSegments || []).join('\n\n') || '(No system instructions)',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(cwd, 'chat_history.md'),
+      (analyzed.priorDialogueParts || []).join('\n\n') || '(No prior dialogue history)',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(cwd, 'latest_prompt.md'),
+      analyzed.userText || '',
+      'utf8',
+    );
+  } catch {
+    // 虚拟工作区写入异常不应阻断对话
+  }
 }
 
 export function foldMessages(messages, hasLiveSession) {
@@ -428,6 +476,7 @@ export class SessionPool {
     // 重生成（Swipe/Regenerate）处理模式：auto（优先 Fork 回滚否则重建）、hint（保缓存+提示忽略上条）、keep（原版行为）
     this.regenerateMode = normalizeRegenerateMode(options.regenerateMode);
     this.fetchRemoteImages = options.fetchRemoteImages !== false;
+    this.virtualWorkspace = options.virtualWorkspace !== false;
     this.useSandbox = options.useSandbox !== false;
     this.log = options.log || (() => {});
 
@@ -510,6 +559,12 @@ export class SessionPool {
     if (typeof patch.fetchRemoteImages === 'boolean') {
       this.fetchRemoteImages = patch.fetchRemoteImages;
     }
+    if (typeof patch.virtualWorkspace === 'boolean') {
+      this.virtualWorkspace = patch.virtualWorkspace;
+      for (const entry of this.sessions.values()) {
+        entry.client.virtualWorkspace = patch.virtualWorkspace;
+      }
+    }
     this.log('INFO', 'session_pool_config_updated', {
       turnTimeoutSeconds: Math.round(this.turnTimeoutMs / 1000),
       includeThoughts: this.includeThoughts,
@@ -517,6 +572,7 @@ export class SessionPool {
       injectWorldbookDelta: this.injectWorldbookDelta,
       regenerateMode: this.regenerateMode,
       fetchRemoteImages: this.fetchRemoteImages,
+      virtualWorkspace: this.virtualWorkspace,
     });
   }
 
@@ -640,6 +696,7 @@ export class SessionPool {
       injectWorldbookDelta: this.injectWorldbookDelta,
       regenerateMode: this.regenerateMode,
       fetchRemoteImages: this.fetchRemoteImages,
+      virtualWorkspace: this.virtualWorkspace,
       tier: this.latestTier,
       warnings: this.warnings,
       lastTurnMetrics: this.lastTurnMetrics,
@@ -991,12 +1048,16 @@ export class SessionPool {
 
     if (!entry) {
       const cwd = path.join(this.workspacesRoot, chatKey);
+      if (this.virtualWorkspace) {
+        syncVirtualWorkspace(cwd, analyzed);
+      }
       const client = new AcpClient({
         agyPath: this.agyPath,
         cwd,
         chatKey,
         includeThoughts: this.includeThoughts,
         useSandbox: this.useSandbox,
+        virtualWorkspace: this.virtualWorkspace,
         log: this.log,
       });
 
@@ -1081,6 +1142,9 @@ export class SessionPool {
     } else {
       entry.busy = true;
       entry.lastActiveAt = Date.now();
+      if (this.virtualWorkspace && entry.client?.cwd) {
+        syncVirtualWorkspace(entry.client.cwd, analyzed);
+      }
     }
 
     // 组装本轮多模态媒体块（本地 Base64 + 可选自动拉取外链 HTTP(S) 图片）

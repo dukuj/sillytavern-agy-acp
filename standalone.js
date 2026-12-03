@@ -27,6 +27,7 @@ const DEFAULT_AUTO_REBUILD = process.env.AGY_ACP_AUTO_REBUILD === '1';
 const DEFAULT_WORLDBOOK_DELTA = process.env.AGY_ACP_WORLDBOOK_DELTA !== '0';
 const DEFAULT_REGENERATE_MODE = normalizeRegenerateMode(process.env.AGY_ACP_REGENERATE_MODE || 'auto');
 const DEFAULT_FETCH_REMOTE_IMAGES = process.env.AGY_ACP_FETCH_REMOTE_IMAGES !== '0';
+const DEFAULT_VIRTUAL_WORKSPACE = process.env.AGY_ACP_VIRTUAL_WORKSPACE !== '0';
 const HEARTBEAT_MS = Math.max(5, Number(process.env.AGY_ACP_HEARTBEAT_SECONDS || 10)) * 1000;
 
 const QUOTA_AUTO_TTL_MS = 5 * 60 * 1000;
@@ -43,6 +44,7 @@ const runtimeConfig = {
   injectWorldbookDelta: DEFAULT_WORLDBOOK_DELTA,
   regenerateMode: DEFAULT_REGENERATE_MODE,
   fetchRemoteImages: DEFAULT_FETCH_REMOTE_IMAGES,
+  virtualWorkspace: DEFAULT_VIRTUAL_WORKSPACE,
   heartbeatSeconds: Math.round(HEARTBEAT_MS / 1000),
 };
 
@@ -96,6 +98,7 @@ const sessionPool = new SessionPool({
   injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
   regenerateMode: runtimeConfig.regenerateMode,
   fetchRemoteImages: runtimeConfig.fetchRemoteImages,
+  virtualWorkspace: runtimeConfig.virtualWorkspace,
   useSandbox: true,
   log,
 });
@@ -156,6 +159,7 @@ const bridge = createBridgeServer({
       if (typeof body.injectWorldbookDelta === 'boolean') runtimeConfig.injectWorldbookDelta = body.injectWorldbookDelta;
       if (typeof body.regenerateMode === 'string') runtimeConfig.regenerateMode = normalizeRegenerateMode(body.regenerateMode);
       if (typeof body.fetchRemoteImages === 'boolean') runtimeConfig.fetchRemoteImages = body.fetchRemoteImages;
+      if (typeof body.virtualWorkspace === 'boolean') runtimeConfig.virtualWorkspace = body.virtualWorkspace;
 
       sessionPool.updateConfig({
         turnTimeoutSeconds: runtimeConfig.turnTimeoutSeconds,
@@ -164,6 +168,7 @@ const bridge = createBridgeServer({
         injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
         regenerateMode: runtimeConfig.regenerateMode,
         fetchRemoteImages: runtimeConfig.fetchRemoteImages,
+        virtualWorkspace: runtimeConfig.virtualWorkspace,
       });
 
       return { ok: true, config: { ...runtimeConfig } };

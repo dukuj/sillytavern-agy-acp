@@ -412,6 +412,7 @@
       const wbDeltaChk = document.getElementById('agy-acp-wb-delta');
       const autoRebuildChk = document.getElementById('agy-acp-auto-rebuild');
       const fetchRemoteImgChk = document.getElementById('agy-acp-fetch-remote-img');
+      const virtualWsChk = document.getElementById('agy-acp-virtual-ws');
       const regenSelect = document.getElementById('agy-acp-regenerate-mode');
       if (timeoutInput && document.activeElement !== timeoutInput) {
         timeoutInput.value = String(srvCfg.turnTimeoutSeconds ?? 300);
@@ -421,6 +422,7 @@
       if (wbDeltaChk) wbDeltaChk.checked = srvCfg.injectWorldbookDelta !== false;
       if (autoRebuildChk) autoRebuildChk.checked = Boolean(srvCfg.autoRebuildOnEdit);
       if (fetchRemoteImgChk) fetchRemoteImgChk.checked = srvCfg.fetchRemoteImages !== false;
+      if (virtualWsChk) virtualWsChk.checked = srvCfg.virtualWorkspace !== false;
       if (regenSelect && document.activeElement !== regenSelect) {
         regenSelect.value = String(srvCfg.regenerateMode || 'auto');
       }
@@ -618,6 +620,10 @@
               <input id="agy-acp-fetch-remote-img" type="checkbox" checked />
               <span>自动下载外链 HTTP(S) 图片转为 Base64 发送（单图上限 5MB）</span>
             </label>
+            <label class="checkbox_label" for="agy-acp-virtual-ws">
+              <input id="agy-acp-virtual-ws" type="checkbox" checked />
+              <span>虚拟只读工作区（将设定/历史物化为安全只读文件，放行工作区内 ls/cat 读取，严禁写入与越权）</span>
+            </label>
             <div class="agy-acp-config-row">
               <span>重生成（Swipe）防废稿策略</span>
               <select id="agy-acp-regenerate-mode" class="text_pole" style="width:auto;max-width:220px;">
@@ -676,6 +682,10 @@
 
     document.getElementById('agy-acp-fetch-remote-img')?.addEventListener('change', (e) => {
       pushServerConfig({ fetchRemoteImages: Boolean(e.target.checked) });
+    });
+
+    document.getElementById('agy-acp-virtual-ws')?.addEventListener('change', (e) => {
+      pushServerConfig({ virtualWorkspace: Boolean(e.target.checked) });
     });
 
     document.getElementById('agy-acp-regenerate-mode')?.addEventListener('change', (e) => {

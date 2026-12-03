@@ -386,6 +386,75 @@ export async function killProcessTree(child) {
   }
 }
 
+const SAFE_READONLY_CMDS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'pwd']);
+const SHELL_META_RE = /[;&|`$><\r\n]/;
+
+/**
+ * 判断路径是否严格位于允许的工作区目录内（防止 `../` 越权访问）。
+ * @param {string} baseDir
+ * @param {string} targetPath
+ */
+export function isPathInsideWorkspace(baseDir, targetPath) {
+  if (!baseDir || !targetPath) return false;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, targetPath);
+  return (
+    resolvedTarget === resolvedBase ||
+    resolvedTarget.startsWith(resolvedBase + path.sep)
+  );
+}
+
+/**
+ * 虚拟工作区模式下，判断 ACP 工具权限请求是否为「严格限定在当前工作区内的只读操作」。
+ * 任何写入、删除、网络、管道/命令拼接或越出工作区的路径一律拒绝。
+ * @param {object} params
+ * @param {string} cwd
+ * @returns {boolean}
+ */
+export function isSafeReadOnlyPermission(params, cwd) {
+  if (!cwd || !params || typeof params !== 'object') return false;
+  const toolCall = params.toolCall || params.tool_call || {};
+  const kind = String(toolCall.kind || '').toLowerCase();
+  const title = String(toolCall.title || '').trim();
+  const locations = Array.isArray(toolCall.locations) ? toolCall.locations : [];
+
+  // 若携带文件路径列表，所有路径必须严格在 cwd 内
+  for (const loc of locations) {
+    const locPath = typeof loc === 'string' ? loc : loc?.path;
+    if (locPath && !isPathInsideWorkspace(cwd, locPath)) {
+      return false;
+    }
+  }
+
+  // 1. 明确的只读文件/搜索类工具（且非执行/写入/删除）
+  if (kind === 'read' || kind === 'search') {
+    return true;
+  }
+
+  // 2. 严格白名单的只读查看命令（如 `ls -la`、`cat world_info.md`）
+  if (!title || SHELL_META_RE.test(title)) {
+    return false;
+  }
+  const tokens = title.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const cmd = tokens[0].toLowerCase();
+  if (!SAFE_READONLY_CMDS.has(cmd)) {
+    return false;
+  }
+
+  for (let i = 1; i < tokens.length; i++) {
+    const arg = tokens[i];
+    if (arg.startsWith('-')) continue;
+    if (arg.includes('..')) return false;
+    if (arg.startsWith('~')) return false;
+    if ((arg.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(arg)) && !isPathInsideWorkspace(cwd, arg)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export class AcpClient extends EventEmitter {
   /**
    * @param {object} options
@@ -394,6 +463,7 @@ export class AcpClient extends EventEmitter {
    * @param {string} [options.chatKey]
    * @param {boolean} [options.includeThoughts]
    * @param {boolean} [options.useSandbox]
+   * @param {boolean} [options.virtualWorkspace]
    * @param {(level: string, event: string, meta?: object) => void} [options.log]
    */
   constructor(options) {
@@ -403,6 +473,7 @@ export class AcpClient extends EventEmitter {
     this.chatKey = options.chatKey || 'unknown';
     this.includeThoughts = Boolean(options.includeThoughts);
     this.useSandbox = options.useSandbox !== false;
+    this.virtualWorkspace = Boolean(options.virtualWorkspace);
     this.log = options.log || (() => {});
 
     this.child = null;
@@ -507,7 +578,7 @@ export class AcpClient extends EventEmitter {
         protocolVersion: 1,
         clientCapabilities: {
           fs: {
-            readTextFile: false,
+            readTextFile: this.virtualWorkspace,
             writeTextFile: false,
           },
         },
@@ -1087,8 +1158,67 @@ export class AcpClient extends EventEmitter {
   #handleServerRequest(msg) {
     const { id, method, params } = msg;
 
+    // 虚拟工作区模式下，仅允许读取当前会话目录内的虚拟文本文件
+    if (this.virtualWorkspace && (method === 'fs/read_text_file' || method === 'fs/readTextFile')) {
+      const targetPath = String(params?.path || '').trim();
+      if (targetPath && isPathInsideWorkspace(this.cwd, targetPath)) {
+        const resolved = path.resolve(this.cwd, targetPath);
+        try {
+          const content = fs.readFileSync(resolved, 'utf8');
+          this.log('INFO', 'acp_virtual_fs_read', {
+            chatKey: this.chatKey,
+            sessionId: this.sessionId,
+            file: path.relative(this.cwd, resolved),
+            chars: content.length,
+          });
+          this.#writeJson({
+            jsonrpc: '2.0',
+            id,
+            result: { content },
+          });
+          return;
+        } catch (err) {
+          this.#writeJson({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32000, message: `Failed to read virtual workspace file: ${err.message}` },
+          });
+          return;
+        }
+      }
+    }
+
     if (method === 'session/request_permission' || method.endsWith('/request_permission')) {
       const options = Array.isArray(params?.options) ? params.options : [];
+
+      if (this.virtualWorkspace && isSafeReadOnlyPermission(params, this.cwd)) {
+        const allowOpt = options.find(
+          (opt) =>
+            opt &&
+            (opt.kind === 'allow_once' ||
+              opt.kind === 'allow_always' ||
+              /allow|approve/i.test(String(opt.kind || opt.optionId || ''))),
+        );
+        if (allowOpt?.optionId) {
+          this.log('INFO', 'acp_permission_allowed_readonly', {
+            chatKey: this.chatKey,
+            sessionId: params?.sessionId || this.sessionId,
+            toolTitle: params?.toolCall?.title || params?.toolCallId || 'unknown',
+            optionId: allowOpt.optionId,
+          });
+          try {
+            this.#writeJson({
+              jsonrpc: '2.0',
+              id,
+              result: { outcome: { outcome: 'selected', optionId: allowOpt.optionId } },
+            });
+          } catch {
+            // ignore
+          }
+          return;
+        }
+      }
+
       const rejectOpt = options.find(
         (opt) =>
           opt &&
