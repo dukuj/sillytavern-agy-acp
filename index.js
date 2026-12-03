@@ -19,6 +19,7 @@ const LOG_FILE = path.join(PLUGIN_DIR, 'agy-acp.log');
 const WORKSPACES_ROOT = path.join(PLUGIN_DIR, 'workspaces');
 const BRIDGE_HOST = '127.0.0.1';
 const BRIDGE_PORT = Number(process.env.AGY_ACP_PORT || 8770);
+const UPSTREAM_URL = String(process.env.AGY_ACP_UPSTREAM || '').trim().replace(/\/+$/, '');
 const AGY_PATH = process.env.AGY_ACP_BIN || DEFAULT_AGY_PATH;
 const IDLE_MINUTES = Number(process.env.AGY_ACP_IDLE_MINUTES || 30);
 const DEFAULT_TURN_TIMEOUT_SECONDS = Number(process.env.AGY_ACP_TURN_TIMEOUT_SECONDS || 300);
@@ -104,11 +105,73 @@ async function getQuotaSnapshot({ force = false } = {}) {
   return { ...fresh, cached: false, ageSeconds: 0 };
 }
 
+async function proxyToUpstream(res, method, adminPath, body = undefined) {
+  try {
+    const upstreamRes = await fetch(`${UPSTREAM_URL}${adminPath}`, {
+      method,
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(30_000),
+    });
+    const text = await upstreamRes.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { ok: false, error: text.slice(0, 200) };
+    }
+    return res.status(upstreamRes.status).json(data);
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      running: false,
+      reason: 'upstream_unreachable',
+      error: `无法连接宿主机 AGY ACP 桥 (${UPSTREAM_URL}): ${err.message}`,
+    });
+  }
+}
+
 /**
  * SillyTavern 插件初始化入口。
  * @param {import('express').Router} router 挂载于 `/api/plugins/agy-acp`
  */
 export async function init(router) {
+  // 单用户守卫：严禁多用户模式下共用同一个 AGY 账号
+  const enableUserAccounts = Boolean(getConfigValue('enableUserAccounts', false, 'boolean'));
+
+  // 代理模式：适用于 SillyTavern 在 Alpine Docker 内、standalone.js 跑在宿主机的场景
+  if (UPSTREAM_URL && !enableUserAccounts) {
+    const parsedUpstream = new URL(UPSTREAM_URL);
+    const allowedHosts = new Set(['127.0.0.1', 'localhost', 'host.docker.internal']);
+    if (!allowedHosts.has(parsedUpstream.hostname)) {
+      log('ERROR', 'upstream_host_forbidden', { upstream: UPSTREAM_URL });
+      pluginState = {
+        ok: false,
+        running: false,
+        startedAt: null,
+        reason: 'upstream_host_forbidden',
+        message: `AGY_ACP_UPSTREAM 仅允许回环地址（127.0.0.1 / localhost / host.docker.internal）`,
+      };
+    } else {
+      router.get('/status', (_req, res) => proxyToUpstream(res, 'GET', '/admin/status'));
+      router.get('/quota', (req, res) => {
+        const force = req.query?.force === '1' || req.query?.force === 'true';
+        return proxyToUpstream(res, 'GET', `/admin/quota${force ? '?force=1' : ''}`);
+      });
+      router.post('/reset', (req, res) => proxyToUpstream(res, 'POST', '/admin/reset', req.body || {}));
+      router.post('/config', (req, res) => proxyToUpstream(res, 'POST', '/admin/config', req.body || {}));
+      pluginState = {
+        ok: true,
+        running: true,
+        startedAt: new Date().toISOString(),
+        reason: 'proxy',
+        message: `Proxying admin API to ${UPSTREAM_URL}`,
+      };
+      console.log(`[agy-acp] v${PLUGIN_VERSION} Proxy mode active -> ${UPSTREAM_URL}`);
+      return;
+    }
+  }
+
   router.get('/status', (_req, res) => {
     res.json({
       plugin: info.id,
@@ -197,7 +260,6 @@ export async function init(router) {
   });
 
   // 单用户守卫：严禁多用户模式下共用同一个 AGY 账号
-  const enableUserAccounts = Boolean(getConfigValue('enableUserAccounts', false, 'boolean'));
   if (enableUserAccounts) {
     const refusalMessage =
       '拒绝启动 AGY ACP Bridge：检测到 enableUserAccounts=true。多用户会共用同一个 AGY 账号，属服务条款明令禁止的额度共享。';

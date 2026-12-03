@@ -197,6 +197,7 @@ export function createBridgeServer({
   sessionPool,
   getModels,
   getRuntimeOptions = () => ({ inlineErrors: true, heartbeatMs: 10_000 }),
+  adminHandlers = null,
   log = () => {},
 }) {
   if (host !== '127.0.0.1' && host !== 'localhost') {
@@ -244,6 +245,37 @@ export function createBridgeServer({
     if (method === 'POST' && isChatCompletionsRoute(pathname)) {
       await handleChatCompletions(req, res, { sessionPool, getRuntimeOptions, log });
       return;
+    }
+
+    if (adminHandlers) {
+      if (method === 'GET' && pathname === '/admin/status' && typeof adminHandlers.getStatus === 'function') {
+        sendJson(res, 200, await adminHandlers.getStatus());
+        return;
+      }
+      if (method === 'GET' && pathname === '/admin/quota' && typeof adminHandlers.getQuota === 'function') {
+        const parsed = new URL(req.url || '/admin/quota', 'http://127.0.0.1');
+        const force = parsed.searchParams.get('force') === '1' || parsed.searchParams.get('force') === 'true';
+        sendJson(res, 200, await adminHandlers.getQuota({ force }));
+        return;
+      }
+      if (method === 'POST' && pathname === '/admin/reset' && typeof adminHandlers.postReset === 'function') {
+        try {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, await adminHandlers.postReset(body));
+        } catch (err) {
+          sendOpenAiError(res, err.statusCode || 400, err.message);
+        }
+        return;
+      }
+      if (method === 'POST' && pathname === '/admin/config' && typeof adminHandlers.postConfig === 'function') {
+        try {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, await adminHandlers.postConfig(body));
+        } catch (err) {
+          sendOpenAiError(res, err.statusCode || 400, err.message);
+        }
+        return;
+      }
     }
 
     sendOpenAiError(res, 404, `Unknown route: ${method} ${pathname}`, 'not_found_error');
