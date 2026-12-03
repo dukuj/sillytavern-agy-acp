@@ -55,11 +55,33 @@ export const FALLBACK_MODELS = [
 ];
 
 /**
- * 创建仅记录事件元数据、不记录角色卡或对话正文的脱敏文件日志器。
+ * 创建仅记录事件元数据、不记录角色卡或对话正文的脱敏文件日志器（内置 5MB 自动轮转）。
  * @param {string} logFilePath
+ * @param {object} [options]
+ * @param {number} [options.maxBytes]
  */
-export function createLogger(logFilePath) {
+export function createLogger(logFilePath, { maxBytes = 5 * 1024 * 1024 } = {}) {
   fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+  let writesSinceCheck = 50;
+
+  const maybeRotate = () => {
+    try {
+      if (fs.existsSync(logFilePath)) {
+        const stat = fs.statSync(logFilePath);
+        if (stat.size >= maxBytes) {
+          const backupPath = `${logFilePath}.old`;
+          try {
+            if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
+          } catch {
+            // ignore
+          }
+          fs.renameSync(logFilePath, backupPath);
+        }
+      }
+    } catch {
+      // 日志轮转异常不应中断主流程
+    }
+  };
 
   return function log(level, event, meta = undefined) {
     const entry = {
@@ -70,6 +92,10 @@ export function createLogger(logFilePath) {
     };
     const line = JSON.stringify(entry) + '\n';
     try {
+      if (++writesSinceCheck >= 50) {
+        writesSinceCheck = 0;
+        maybeRotate();
+      }
       fs.appendFileSync(logFilePath, line, 'utf8');
     } catch {
       // 日志落盘异常不应中断主流程
@@ -653,16 +679,20 @@ export class AcpClient extends EventEmitter {
 
   /**
    * 发送单轮 `session/prompt`，流式收集 `session/update` 增量并处理超时与客户端中断。
-   * 支持标准 ACP 多模态 `ContentBlock[]`（text / image / audio）。
+   * 支持标准 ACP 多模态 `ContentBlock[]`（text / image / audio）与独立思考流回调。
    * @param {string} userText
    * @param {object} [options]
    * @param {Array<{type: string, mimeType?: string, data?: string, text?: string}>} [options.mediaBlocks]
    * @param {(deltaText: string) => void} [options.onChunk]
+   * @param {(deltaThought: string) => void} [options.onThoughtChunk]
    * @param {number} [options.timeoutMs]
    * @param {boolean} [options.includeThoughts]
    * @param {AbortSignal} [options.signal]
    */
-  async prompt(userText, { mediaBlocks = [], onChunk, timeoutMs = 300_000, includeThoughts, signal } = {}) {
+  async prompt(
+    userText,
+    { mediaBlocks = [], onChunk, onThoughtChunk, timeoutMs = 300_000, includeThoughts, signal } = {},
+  ) {
     if (!this.sessionId) {
       throw new Error('ACP session is not initialized');
     }
@@ -672,6 +702,7 @@ export class AcpClient extends EventEmitter {
 
     const emitThoughts = includeThoughts !== undefined ? Boolean(includeThoughts) : this.includeThoughts;
     let fullText = '';
+    let fullThoughts = '';
     let thoughtChars = 0;
     let permissionDeniedCount = 0;
     let timedOut = false;
@@ -689,10 +720,15 @@ export class AcpClient extends EventEmitter {
       onThoughtChunk: (delta) => {
         if (!delta) return;
         thoughtChars += delta.length;
+        fullThoughts += delta;
         if (!emitThoughts || streamingStopped) return;
-        fullText += delta;
-        if (typeof onChunk === 'function') {
-          onChunk(delta);
+        if (typeof onThoughtChunk === 'function') {
+          onThoughtChunk(delta);
+        } else {
+          fullText += delta;
+          if (typeof onChunk === 'function') {
+            onChunk(delta);
+          }
         }
       },
       onPermissionDenied: () => {
@@ -795,6 +831,7 @@ export class AcpClient extends EventEmitter {
 
         return {
           text: fullText,
+          thoughts: fullThoughts,
           stopReason: timedOut ? 'timeout' : 'cancelled',
           finishReason: timedOut ? 'length' : 'stop',
           usage: null,
@@ -807,6 +844,7 @@ export class AcpClient extends EventEmitter {
 
       return {
         text: fullText,
+        thoughts: fullThoughts,
         stopReason: winner?.stopReason || 'end_turn',
         finishReason: winner?.stopReason === 'max_tokens' ? 'length' : 'stop',
         usage: winner?.usage || null,

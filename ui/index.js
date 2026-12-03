@@ -370,10 +370,23 @@
             const ctxUsed = s.contextWindow?.used ?? 0;
             const ctxSize = s.contextWindow?.size ?? 0;
             const ctxTxt = ctxSize > 0 ? `${formatNumber(ctxUsed)} / ${formatNumber(ctxSize)}` : '--';
+            const capBadges = [];
+            if (s.supportsImagePrompt === true) {
+              capBadges.push('<span class="agy-acp-badge ok" title="本机 agy acp 支持多模态图片输入">图片✓</span>');
+            } else if (s.supportsImagePrompt === false) {
+              capBadges.push('<span class="agy-acp-badge off" title="本机 agy acp 不支持图片输入">图片✗</span>');
+            }
+            if (s.supportsSessionFork === true) {
+              const cpCount = Number(s.checkpointsCount || 0);
+              capBadges.push(
+                `<span class="agy-acp-badge tier" title="支持 session/fork 无损回滚（当前已存 ${cpCount} 个检查点）">Fork✓${cpCount > 0 ? `(${cpCount})` : ''}</span>`,
+              );
+            }
+            const capsHtml = capBadges.length > 0 ? ` ${capBadges.join(' ')}` : '';
             return `
               <div class="agy-acp-session-item">
                 <div class="agy-acp-session-info">
-                  <div><strong>${escapeHtml(s.model || 'default')}</strong> · ${s.turnCount} 轮 ${s.busy ? '（生成中）' : ''}</div>
+                  <div><strong>${escapeHtml(s.model || 'default')}</strong> · ${s.turnCount} 轮 ${s.busy ? '（生成中）' : ''}${capsHtml}</div>
                   <div class="agy-acp-session-id">key: ${escapeHtml(s.chatKey)} · 上下文: ${ctxTxt}</div>
                 </div>
                 <button type="button" class="agy-acp-btn danger agy-acp-close-one" data-chat-key="${escapeHtml(s.chatKey)}">关闭</button>
@@ -398,6 +411,7 @@
       const inlineErrChk = document.getElementById('agy-acp-inline-errors');
       const wbDeltaChk = document.getElementById('agy-acp-wb-delta');
       const autoRebuildChk = document.getElementById('agy-acp-auto-rebuild');
+      const fetchRemoteImgChk = document.getElementById('agy-acp-fetch-remote-img');
       const regenSelect = document.getElementById('agy-acp-regenerate-mode');
       if (timeoutInput && document.activeElement !== timeoutInput) {
         timeoutInput.value = String(srvCfg.turnTimeoutSeconds ?? 300);
@@ -406,6 +420,7 @@
       if (inlineErrChk) inlineErrChk.checked = srvCfg.inlineErrors !== false;
       if (wbDeltaChk) wbDeltaChk.checked = srvCfg.injectWorldbookDelta !== false;
       if (autoRebuildChk) autoRebuildChk.checked = Boolean(srvCfg.autoRebuildOnEdit);
+      if (fetchRemoteImgChk) fetchRemoteImgChk.checked = srvCfg.fetchRemoteImages !== false;
       if (regenSelect && document.activeElement !== regenSelect) {
         regenSelect.value = String(srvCfg.regenerateMode || 'auto');
       }
@@ -597,7 +612,11 @@
             </label>
             <label class="checkbox_label" for="agy-acp-include-thoughts">
               <input id="agy-acp-include-thoughts" type="checkbox" />
-              <span>将模型思考流（agent_thought_chunk）拼入正文输出</span>
+              <span>通过 reasoning_content 输出思考过程（适配酒馆原生折叠思考框）</span>
+            </label>
+            <label class="checkbox_label" for="agy-acp-fetch-remote-img">
+              <input id="agy-acp-fetch-remote-img" type="checkbox" checked />
+              <span>自动下载外链 HTTP(S) 图片转为 Base64 发送（单图上限 5MB）</span>
             </label>
             <div class="agy-acp-config-row">
               <span>重生成（Swipe）防废稿策略</span>
@@ -653,6 +672,10 @@
 
     document.getElementById('agy-acp-include-thoughts')?.addEventListener('change', (e) => {
       pushServerConfig({ includeThoughts: Boolean(e.target.checked) });
+    });
+
+    document.getElementById('agy-acp-fetch-remote-img')?.addEventListener('change', (e) => {
+      pushServerConfig({ fetchRemoteImages: Boolean(e.target.checked) });
     });
 
     document.getElementById('agy-acp-regenerate-mode')?.addEventListener('change', (e) => {

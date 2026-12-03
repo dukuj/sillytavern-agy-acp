@@ -317,6 +317,7 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
   const toolCallId = toolWrapper ? `call_${crypto.randomBytes(10).toString('hex')}` : null;
   const runtimeOptions = getRuntimeOptions();
   const inlineErrors = runtimeOptions?.inlineErrors !== false;
+  const includeThoughts = Boolean(runtimeOptions?.includeThoughts);
   const heartbeatMs = Math.max(5000, Number(runtimeOptions?.heartbeatMs || 10_000));
 
   if (Array.isArray(body?.tools) && body.tools.length > 0 && !toolWrapper) {
@@ -397,6 +398,24 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
           ],
         });
       }
+    };
+
+    const emitThoughtDelta = (deltaThought) => {
+      if (!deltaThought || abortController.signal.aborted || res.writableEnded || res.destroyed) return;
+      ensureSseOpen();
+      writeSseFrame(res, {
+        id: completionId,
+        object: 'chat.completion.chunk',
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            delta: { reasoning_content: deltaThought },
+            finish_reason: null,
+          },
+        ],
+      });
     };
 
     const emitTextDelta = (deltaText) => {
@@ -487,6 +506,11 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
         onChunk: (deltaText) => {
           emitTextDelta(deltaText);
         },
+        onThoughtChunk: includeThoughts
+          ? (deltaThought) => {
+              emitThoughtDelta(deltaThought);
+            }
+          : undefined,
       });
 
       if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
@@ -592,6 +616,7 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
       messages,
       model,
       signal: abortController.signal,
+      onThoughtChunk: includeThoughts ? () => {} : undefined,
     });
 
     if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
@@ -612,6 +637,7 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
       ? {
           role: 'assistant',
           content: null,
+          ...(includeThoughts && result.thoughts ? { reasoning_content: result.thoughts } : {}),
           tool_calls: [
             {
               id: toolCallId,
@@ -626,6 +652,7 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
       : {
           role: 'assistant',
           content: finalText,
+          ...(includeThoughts && result.thoughts ? { reasoning_content: result.thoughts } : {}),
         };
 
     sendJson(res, 200, {

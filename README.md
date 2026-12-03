@@ -19,8 +19,10 @@
   - 新触发的绿灯世界书自动以增量片段注入，不破坏会话缓存；
   - 检测到用户在酒馆中修改历史楼层、删楼或切换分支时，自动平滑关闭旧会话并重建同步。
 - **单字符串输出封装 `tool_calls` 实时兼容 + 楼层内报错展示**：自动识别酒馆预设中的单字符串输出封装工具（如 `submit_story_output`、`izumi_content`），真流式封装为标准 OpenAI `tool_calls` 返回；工具权限被拒或发生异常时在楼层气泡内给出清晰提示，告别静默空回。
-- **多模态图片 / 音频输入支持**：自动解析酒馆 OpenAI 格式的 Base64 `image_url` / `input_audio` 并转换为标准 ACP `ContentBlock[]` 发送，握手自动探测 `promptCapabilities.image`，并将媒体指纹计入消息哈希防止“换图不改字”误判重生成。
-- **重生成（Swipe / Regenerate）防废稿残留**：支持三种策略（前端面板可热切换）：默认 `auto` 模式（若 `agy acp` 支持 `session/fork` 则通过检查点无损回滚并保留 KV 缓存，否则自动重建干净会话）、`hint`（保缓存并附加忽略上条废稿提示）、`keep`（原版行为）。
+- **原生折叠思考框（`reasoning_content`）**：开启思考流后通过标准 OpenAI `reasoning_content` 字段独立输出，直接适配 SillyTavern 原生可折叠思考块，不污染正文。
+- **多模态图片 / 音频输入支持**：自动解析酒馆 Base64 `image_url` / `input_audio` 并支持自动拉取外链 HTTP(S) 图片转 Base64（上限 5MB），握手探测 `promptCapabilities.image`，并将媒体指纹计入消息哈希防止“换图不改字”误判重生成。
+- **重生成（Swipe）与多步删楼无损回滚 + AI 改楼检测**：内置最多 5 轮的 `session/fork` 检查点历史栈，支持三种重生成策略（`auto` 优先 Fork 无损回滚否则重建、`hint`、`keep`），多步删楼亦可命中检查点保缓存回滚；同时检测手动编辑 AI 上一条回复并给出提示/同步。
+- **前端能力徽章与日志自动轮转**：活跃会话卡片直出 `图片✓`/`Fork✓` 能力徽章，`agy-acp.log` 达到 5MB 自动轮转防膨胀。
 - **单轮默认 300 秒超时 + 全工具权限拦截**：适配万字长文大卡，协议层拒绝全部内置工具权限，零第三方依赖，支持 Windows 与 Linux VPS。
 
 ---
@@ -112,9 +114,10 @@ https://github.com/isomerpoi/sillytavern-agy-acp
 | `AGY_ACP_IDLE_MINUTES` | `30` | 会话空闲回收分钟数 |
 | `AGY_ACP_TURN_TIMEOUT_SECONDS` | `300` | 单轮生成超时秒数（也可在前端面板热修改） |
 | `AGY_ACP_HEARTBEAT_SECONDS` | `10` | 流式 SSE 空包心跳间隔秒数 |
-| `AGY_ACP_INCLUDE_THOUGHTS` | `0` | 设为 `1` 将思考流拼入正文（也可在前端面板热切换） |
+| `AGY_ACP_INCLUDE_THOUGHTS` | `0` | 设为 `1` 通过 `reasoning_content` 输出思考过程（适配酒馆原生折叠思考框，可热切换） |
 | `AGY_ACP_INLINE_ERRORS` | `1` | 设为 `0` 关闭楼层内报错展示（改为返回 HTTP 502） |
 | `AGY_ACP_REGENERATE_MODE` | `auto` | 重生成防废稿策略：`auto`（优先 Fork 回滚否则重建）、`hint`（保缓存+忽略废稿提示）、`keep`（原版行为） |
+| `AGY_ACP_FETCH_REMOTE_IMAGES` | `1` | 设为 `0` 关闭自动下载外链 HTTP(S) 图片转 Base64（单图上限 5MB） |
 
 ---
 
