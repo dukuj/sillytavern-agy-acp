@@ -334,7 +334,7 @@ export function analyzeMessages(messages) {
   for (let i = 0; i < messages.length; i++) {
     if (i === targetIndex) continue;
     const msg = messages[i];
-    if (!msg || msg.role === 'tool') continue;
+    if (!msg) continue;
     const text = extractTextContent(msg.content, msg.tool_calls);
     const media = extractMediaBlocks(msg.content);
     const hasMedia = media.blocks.length > 0 || media.remoteUrlCount > 0;
@@ -342,6 +342,17 @@ export function analyzeMessages(messages) {
 
     if (msg.role === 'system') {
       if (text) systemSegments.push(text);
+    } else if (msg.role === 'tool') {
+      const mediaPlaceholder = hasMedia
+        ? `[附带 ${media.blocks.length + media.remoteUrlCount} 个媒体文件]`
+        : '';
+      const displayText = text && mediaPlaceholder ? `${mediaPlaceholder}\n${text}` : (text || mediaPlaceholder);
+      const formattedTool = msg.name ? `[${msg.name}]\n${displayText}` : displayText;
+      if (i < targetIndex) {
+        priorDialogueParts.push(formattedTool);
+      } else if (displayText) {
+        systemSegments.push(formattedTool);
+      }
     } else if (i < targetIndex && (msg.role === 'user' || msg.role === 'assistant')) {
       const label = msg.role === 'assistant' ? 'Assistant' : 'User';
       const mediaPlaceholder = hasMedia
