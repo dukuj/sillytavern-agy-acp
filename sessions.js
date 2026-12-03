@@ -7,6 +7,109 @@ import { AcpClient, DEFAULT_AGY_PATH } from './acp.js';
 const PREFERRED_TOOL_TEXT_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
 const MAX_DELTA_SEGMENT_CHARS = 4000;
 const MAX_DELTA_TOTAL_CHARS = 6000;
+const VALID_REGENERATE_MODES = new Set(['auto', 'hint', 'keep']);
+const REGENERATE_HINT_PREFIX =
+  '[系统提示：用户请求重新生成上一轮回复。请忽略你紧邻的上一条回答，针对以下用户输入重新生成一版不同的回复。]';
+
+export function normalizeRegenerateMode(mode) {
+  const val = String(mode || '').trim().toLowerCase();
+  return VALID_REGENERATE_MODES.has(val) ? val : 'auto';
+}
+
+/**
+ * 解析 Base64 Data URI（如 `data:image/png;base64,iVBOR...`）。
+ * @param {string} uri
+ * @returns {{ mimeType: string, data: string } | null}
+ */
+export function parseDataUri(uri) {
+  if (typeof uri !== 'string') return null;
+  const trimmed = uri.trim();
+  const match = /^data:([^;,]+)(?:;[^;,]+)*;base64,(.+)$/is.exec(trimmed);
+  if (!match) return null;
+  const mimeType = match[1].trim().toLowerCase();
+  const data = match[2].replace(/\s+/g, '');
+  if (!mimeType || !data) return null;
+  return { mimeType, data };
+}
+
+/**
+ * 从 OpenAI 消息的 `content` 数组中提取多模态媒体块，并转换为标准 ACP `ContentBlock[]`（image / audio）。
+ * @param {unknown} content
+ * @returns {{ blocks: Array<{type: 'image'|'audio', mimeType: string, data: string}>, remoteUrlCount: number }}
+ */
+export function extractMediaBlocks(content) {
+  const blocks = [];
+  let remoteUrlCount = 0;
+  if (!Array.isArray(content)) {
+    return { blocks, remoteUrlCount };
+  }
+
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+
+    // 1. OpenAI 标准图片格式：{ type: 'image_url', image_url: { url: 'data:image/...;base64,...' } }
+    if (part.type === 'image_url') {
+      const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+      if (typeof url === 'string' && url.trim()) {
+        const parsed = parseDataUri(url);
+        if (parsed) {
+          blocks.push({
+            type: 'image',
+            mimeType: parsed.mimeType,
+            data: parsed.data,
+          });
+        } else if (/^https?:\/\//i.test(url.trim())) {
+          remoteUrlCount += 1;
+        }
+      }
+      continue;
+    }
+
+    // 2. OpenAI 音频格式：{ type: 'input_audio', input_audio: { data: '...', format: 'wav' } }
+    if (part.type === 'input_audio' && part.input_audio && typeof part.input_audio.data === 'string') {
+      const fmt = String(part.input_audio.format || 'wav').trim().toLowerCase();
+      const mimeType = fmt.includes('/') ? fmt : `audio/${fmt}`;
+      const data = part.input_audio.data.replace(/\s+/g, '');
+      if (data) {
+        blocks.push({ type: 'audio', mimeType, data });
+      }
+      continue;
+    }
+
+    // 3. 兼容直接传入 ACP / Anthropic 风格图片块
+    if (part.type === 'image') {
+      if (typeof part.data === 'string' && typeof part.mimeType === 'string') {
+        const data = part.data.replace(/\s+/g, '');
+        if (data) {
+          blocks.push({ type: 'image', mimeType: part.mimeType.trim().toLowerCase(), data });
+        }
+      } else if (
+        part.source &&
+        part.source.type === 'base64' &&
+        typeof part.source.data === 'string' &&
+        typeof part.source.media_type === 'string'
+      ) {
+        const data = part.source.data.replace(/\s+/g, '');
+        if (data) {
+          blocks.push({
+            type: 'image',
+            mimeType: part.source.media_type.trim().toLowerCase(),
+            data,
+          });
+        }
+      }
+    }
+  }
+
+  return { blocks, remoteUrlCount };
+}
+
+function computeMediaFingerprint(mediaBlocks) {
+  if (!Array.isArray(mediaBlocks) || mediaBlocks.length === 0) return '';
+  return mediaBlocks
+    .map((b) => `${b.type}:${b.mimeType}:${sha256Short(b.data)}`)
+    .join(',');
+}
 
 function sha256Short(text) {
   return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
@@ -165,6 +268,11 @@ export function analyzeMessages(messages) {
 
   const targetMsg = targetIndex >= 0 ? messages[targetIndex] : null;
   const rawUserText = targetMsg ? extractTextContent(targetMsg.content, targetMsg.tool_calls) : '';
+  const targetMedia = targetMsg
+    ? extractMediaBlocks(targetMsg.content)
+    : { blocks: [], remoteUrlCount: 0 };
+  const userMediaBlocks = targetMedia.blocks;
+  const userMediaFingerprint = computeMediaFingerprint(userMediaBlocks);
 
   const systemSegments = [];
   const priorDialogueParts = [];
@@ -175,15 +283,24 @@ export function analyzeMessages(messages) {
     const msg = messages[i];
     if (!msg || msg.role === 'tool') continue;
     const text = extractTextContent(msg.content, msg.tool_calls);
-    if (!text) continue;
+    const media = extractMediaBlocks(msg.content);
+    const hasMedia = media.blocks.length > 0 || media.remoteUrlCount > 0;
+    if (!text && !hasMedia) continue;
 
     if (msg.role === 'system') {
-      systemSegments.push(text);
+      if (text) systemSegments.push(text);
     } else if (i < targetIndex && (msg.role === 'user' || msg.role === 'assistant')) {
       const label = msg.role === 'assistant' ? 'Assistant' : 'User';
-      priorDialogueParts.push(`${label}: ${text}`);
+      const mediaPlaceholder = hasMedia
+        ? `[附带 ${media.blocks.length + media.remoteUrlCount} 个媒体文件]`
+        : '';
+      const displayText = text && mediaPlaceholder ? `${mediaPlaceholder}\n${text}` : (text || mediaPlaceholder);
+      priorDialogueParts.push(`${label}: ${displayText}`);
       if (msg.role === 'user') {
-        priorUserHashes.push(sha256Short(normalizeParagraphForFingerprint(text)));
+        const mediaFp = computeMediaFingerprint(media.blocks);
+        priorUserHashes.push(
+          sha256Short(`${normalizeParagraphForFingerprint(text)}|${mediaFp}`),
+        );
       }
     }
   }
@@ -200,7 +317,9 @@ export function analyzeMessages(messages) {
 
   return {
     userText: rawUserText,
-    userHash: sha256Short(normalizeParagraphForFingerprint(rawUserText)),
+    userHash: sha256Short(`${normalizeParagraphForFingerprint(rawUserText)}|${userMediaFingerprint}`),
+    userMediaBlocks,
+    userRemoteMediaCount: targetMedia.remoteUrlCount,
     systemSegments,
     systemPrompt,
     priorUserHashes,
@@ -238,6 +357,8 @@ export class SessionPool {
     // 默认关闭前文微变自动销毁重建，防止酒馆深度注入（@Depth）与提示词正则误杀 6 万字缓存
     this.autoRebuildOnEdit = Boolean(options.autoRebuildOnEdit);
     this.injectWorldbookDelta = options.injectWorldbookDelta !== false;
+    // 重生成（Swipe/Regenerate）处理模式：auto（优先 Fork 回滚否则重建）、hint（保缓存+提示忽略上条）、keep（原版行为）
+    this.regenerateMode = normalizeRegenerateMode(options.regenerateMode);
     this.useSandbox = options.useSandbox !== false;
     this.log = options.log || (() => {});
 
@@ -314,11 +435,15 @@ export class SessionPool {
     if (typeof patch.injectWorldbookDelta === 'boolean') {
       this.injectWorldbookDelta = patch.injectWorldbookDelta;
     }
+    if (typeof patch.regenerateMode === 'string') {
+      this.regenerateMode = normalizeRegenerateMode(patch.regenerateMode);
+    }
     this.log('INFO', 'session_pool_config_updated', {
       turnTimeoutSeconds: Math.round(this.turnTimeoutMs / 1000),
       includeThoughts: this.includeThoughts,
       autoRebuildOnEdit: this.autoRebuildOnEdit,
       injectWorldbookDelta: this.injectWorldbookDelta,
+      regenerateMode: this.regenerateMode,
     });
   }
 
@@ -425,6 +550,8 @@ export class SessionPool {
         createdAt: new Date(entry.createdAt).toISOString(),
         lastActiveAt: new Date(entry.lastActiveAt).toISOString(),
         contextWindow: entry.client.contextWindow,
+        supportsImagePrompt: entry.client.supportsImagePrompt,
+        supportsSessionFork: entry.client.supportsSessionFork,
         lastUsage: entry.lastUsage || null,
       });
     }
@@ -436,6 +563,7 @@ export class SessionPool {
       includeThoughts: this.includeThoughts,
       autoRebuildOnEdit: this.autoRebuildOnEdit,
       injectWorldbookDelta: this.injectWorldbookDelta,
+      regenerateMode: this.regenerateMode,
       tier: this.latestTier,
       warnings: this.warnings,
       lastTurnMetrics: this.lastTurnMetrics,
@@ -537,7 +665,7 @@ export class SessionPool {
     }
 
     if (
-      analyzed.userText === entry.lastUserText &&
+      analyzed.userHash === entry.lastUserHash &&
       incomingPrior.length === entry.priorUserCountAtLastTurn
     ) {
       return false;
@@ -617,14 +745,67 @@ export class SessionPool {
 
     let entry = this.sessions.get(chatKey);
     let rebuilt = false;
+    let forkRolledBack = false;
 
     if (entry && !entry.client.isAlive()) {
       this.sessions.delete(chatKey);
       entry = undefined;
     }
 
+    const isRegenerate = Boolean(
+      entry &&
+      entry.lastUserHash !== null &&
+      entry.lastUserHash === analyzed.userHash &&
+      analyzed.priorUserHashes.length === entry.priorUserCountAtLastTurn,
+    );
+
+    if (isRegenerate) {
+      this.log('INFO', 'session_regenerate_detected', {
+        chatKey,
+        sessionId: entry.client.sessionId,
+        regenerateMode: this.regenerateMode,
+        hasForkCheckpoint: Boolean(entry.client.supportsSessionFork && entry.checkpointSessionId),
+      });
+
+      if (this.regenerateMode === 'auto') {
+        if (entry.client.supportsSessionFork && entry.checkpointSessionId) {
+          const discardedId = entry.client.sessionId;
+          try {
+            const freshId = await entry.client.forkSession(entry.checkpointSessionId);
+            entry.client.sessionId = freshId;
+            await entry.client.closeSession(discardedId);
+            forkRolledBack = true;
+            this.log('INFO', 'session_regenerate_fork_rolled_back', {
+              chatKey,
+              checkpointSessionId: entry.checkpointSessionId,
+              discardedSessionId: discardedId,
+              newSessionId: freshId,
+            });
+          } catch (err) {
+            this.log('WARN', 'session_regenerate_fork_failed_rebuilding', {
+              chatKey,
+              error: err.message,
+            });
+            entry.client.supportsSessionFork = false;
+            entry.checkpointSessionId = null;
+          }
+        }
+
+        if (!forkRolledBack) {
+          this.sessions.delete(chatKey);
+          this.log('INFO', 'session_rebuilding_on_regenerate', {
+            chatKey,
+            oldSessionId: entry.client.sessionId,
+          });
+          await entry.client.close();
+          entry = undefined;
+          rebuilt = true;
+        }
+      }
+    }
+
     // 仅当用户显式开启 autoRebuildOnEdit 时才自动销毁重建；默认保留活会话死保缓存
-    if (entry && this.autoRebuildOnEdit && this.#hasHistoryDiverged(entry, analyzed)) {
+    if (entry && !isRegenerate && this.autoRebuildOnEdit && this.#hasHistoryDiverged(entry, analyzed)) {
       this.sessions.delete(chatKey);
       this.log('INFO', 'session_rebuilding_history_modified', {
         chatKey,
@@ -672,14 +853,16 @@ export class SessionPool {
         createdAt: Date.now(),
         lastActiveAt: Date.now(),
         lastUserText: null,
+        lastUserHash: null,
         lastRawSingleUserText: null,
+        checkpointSessionId: null,
         priorUserCountAtLastTurn: 0,
         sentUserHashes: [...analyzed.priorUserHashes],
         knownParagraphHashes,
         turnCount: 0,
         busy: true,
         lastUsage: null,
-         pendingInitialUserOverride:
+        pendingInitialUserOverride:
           initialFirstTurnUser !== analyzed.userText ? initialFirstTurnUser : null,
       };
 
@@ -723,17 +906,18 @@ export class SessionPool {
       entry.lastActiveAt = Date.now();
     }
 
-    const isRegenerate =
-      reused &&
-      entry.lastUserText !== null &&
-      entry.lastUserText === analyzed.userText &&
-      analyzed.priorUserHashes.length === entry.priorUserCountAtLastTurn;
+    if (analyzed.userRemoteMediaCount > 0) {
+      this.addWarning(
+        'remote_image_url_skipped',
+        `检测到 ${analyzed.userRemoteMediaCount} 个远程 HTTP 图片链接。ACP 协议仅支持 Base64 内嵌图片（Data URI），已自动忽略外链图片。`,
+      );
+    }
 
-    if (isRegenerate) {
-      this.log('INFO', 'session_regenerate_detected', {
-        chatKey,
-        sessionId: entry.client.sessionId,
-      });
+    if (analyzed.userMediaBlocks.length > 0 && entry.client.supportsImagePrompt === false) {
+      this.addWarning(
+        'image_prompt_unsupported',
+        '当前本机 agy acp 版本声明不支持多模态图片输入（promptCapabilities.image=false），本轮图片附件已自动跳过。',
+      );
     }
 
     let promptText = entry.pendingInitialUserOverride || analyzed.userText;
@@ -767,7 +951,39 @@ export class SessionPool {
       }
     }
 
+    if (isRegenerate && reused && this.regenerateMode === 'hint') {
+      promptText = promptText
+        ? `${REGENERATE_HINT_PREFIX}\n\n${promptText}`
+        : REGENERATE_HINT_PREFIX;
+    }
+
     try {
+      // 若 agy acp 支持 session/fork 且为 auto 模式，在发新轮次前先存一份干净的 Fork 检查点供后续无损 Swipe
+      if (
+        !forkRolledBack &&
+        this.regenerateMode === 'auto' &&
+        entry.client.supportsSessionFork &&
+        entry.client.sessionId
+      ) {
+        const oldCheckpoint = entry.checkpointSessionId;
+        const baseSessionId = entry.client.sessionId;
+        try {
+          const workingId = await entry.client.forkSession(baseSessionId);
+          entry.checkpointSessionId = baseSessionId;
+          entry.client.sessionId = workingId;
+          if (oldCheckpoint && oldCheckpoint !== baseSessionId) {
+            await entry.client.closeSession(oldCheckpoint);
+          }
+        } catch (err) {
+          this.log('WARN', 'session_fork_checkpoint_disabled', {
+            chatKey,
+            error: err.message,
+          });
+          entry.client.supportsSessionFork = false;
+          entry.checkpointSessionId = null;
+        }
+      }
+
       if (model) {
         if (reused && entry.client.currentModel && entry.client.currentModel !== model) {
           this.addWarning(
@@ -784,10 +1000,12 @@ export class SessionPool {
           sessionId: entry.client.sessionId,
           reused,
           rebuilt,
+          forkRolledBack,
         });
       }
 
       const turnResult = await entry.client.prompt(promptText, {
+        mediaBlocks: analyzed.userMediaBlocks,
         onChunk,
         timeoutMs: this.turnTimeoutMs,
         includeThoughts: this.includeThoughts,
@@ -796,6 +1014,7 @@ export class SessionPool {
 
       entry.turnCount += 1;
       entry.lastUserText = analyzed.userText;
+      entry.lastUserHash = analyzed.userHash;
       if (analyzed.isSingleMergedUserMessage) {
         entry.lastRawSingleUserText = analyzed.userText;
       }
@@ -817,7 +1036,9 @@ export class SessionPool {
         reused,
         rebuilt,
         isRegenerate,
+        forkRolledBack,
         deltaWorldbookCount,
+        mediaCount: analyzed.userMediaBlocks.length,
         model: model || entry.client.currentModel || 'default',
         promptCharsSent: promptText.length,
         userChars: analyzed.userText.length,
@@ -834,6 +1055,7 @@ export class SessionPool {
         sessionId: entry.client.sessionId,
         reused,
         rebuilt,
+        forkRolledBack,
         ...turnResult,
       };
     } catch (err) {

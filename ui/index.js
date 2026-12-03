@@ -398,6 +398,7 @@
       const inlineErrChk = document.getElementById('agy-acp-inline-errors');
       const wbDeltaChk = document.getElementById('agy-acp-wb-delta');
       const autoRebuildChk = document.getElementById('agy-acp-auto-rebuild');
+      const regenSelect = document.getElementById('agy-acp-regenerate-mode');
       if (timeoutInput && document.activeElement !== timeoutInput) {
         timeoutInput.value = String(srvCfg.turnTimeoutSeconds ?? 300);
       }
@@ -405,6 +406,9 @@
       if (inlineErrChk) inlineErrChk.checked = srvCfg.inlineErrors !== false;
       if (wbDeltaChk) wbDeltaChk.checked = srvCfg.injectWorldbookDelta !== false;
       if (autoRebuildChk) autoRebuildChk.checked = Boolean(srvCfg.autoRebuildOnEdit);
+      if (regenSelect && document.activeElement !== regenSelect) {
+        regenSelect.value = String(srvCfg.regenerateMode || 'auto');
+      }
     }
 
     renderChatBar();
@@ -596,6 +600,14 @@
               <span>将模型思考流（agent_thought_chunk）拼入正文输出</span>
             </label>
             <div class="agy-acp-config-row">
+              <span>重生成（Swipe）防废稿策略</span>
+              <select id="agy-acp-regenerate-mode" class="text_pole" style="width:auto;max-width:220px;">
+                <option value="auto">智能回滚/重建（无废稿，优先 Fork）</option>
+                <option value="hint">保缓存 + 提示忽略废稿</option>
+                <option value="keep">仅保缓存（原版行为）</option>
+              </select>
+            </div>
+            <div class="agy-acp-config-row">
               <span>单轮生成超时秒数（万字大卡建议 300）</span>
               <div style="display:flex;align-items:center;gap:6px;">
                 <input id="agy-acp-timeout-sec" class="text_pole" type="number" min="30" max="900" value="300" />
@@ -641,6 +653,10 @@
 
     document.getElementById('agy-acp-include-thoughts')?.addEventListener('change', (e) => {
       pushServerConfig({ includeThoughts: Boolean(e.target.checked) });
+    });
+
+    document.getElementById('agy-acp-regenerate-mode')?.addEventListener('change', (e) => {
+      pushServerConfig({ regenerateMode: String(e.target.value || 'auto') });
     });
 
     document.getElementById('agy-acp-btn-save-timeout')?.addEventListener('click', () => {

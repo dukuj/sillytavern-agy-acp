@@ -11,9 +11,9 @@ import {
   fetchAgyQuota,
 } from './acp.js';
 import { createBridgeServer } from './bridge.js';
-import { SessionPool } from './sessions.js';
+import { normalizeRegenerateMode, SessionPool } from './sessions.js';
 
-const PLUGIN_VERSION = '1.1.1';
+const PLUGIN_VERSION = '1.2.0';
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(PLUGIN_DIR, 'agy-acp.log');
 const WORKSPACES_ROOT = path.join(PLUGIN_DIR, 'workspaces');
@@ -26,6 +26,7 @@ const DEFAULT_INCLUDE_THOUGHTS = process.env.AGY_ACP_INCLUDE_THOUGHTS === '1';
 const DEFAULT_INLINE_ERRORS = process.env.AGY_ACP_INLINE_ERRORS !== '0';
 const DEFAULT_AUTO_REBUILD = process.env.AGY_ACP_AUTO_REBUILD === '1';
 const DEFAULT_WORLDBOOK_DELTA = process.env.AGY_ACP_WORLDBOOK_DELTA !== '0';
+const DEFAULT_REGENERATE_MODE = normalizeRegenerateMode(process.env.AGY_ACP_REGENERATE_MODE || 'auto');
 const HEARTBEAT_MS = Math.max(5, Number(process.env.AGY_ACP_HEARTBEAT_SECONDS || 10)) * 1000;
 
 const QUOTA_AUTO_TTL_MS = 5 * 60 * 1000;
@@ -48,6 +49,7 @@ let runtimeConfig = {
   inlineErrors: DEFAULT_INLINE_ERRORS,
   autoRebuildOnEdit: DEFAULT_AUTO_REBUILD,
   injectWorldbookDelta: DEFAULT_WORLDBOOK_DELTA,
+  regenerateMode: DEFAULT_REGENERATE_MODE,
   heartbeatSeconds: Math.round(HEARTBEAT_MS / 1000),
 };
 let quotaCache = null;
@@ -173,12 +175,16 @@ export async function init(router) {
     if (typeof body.injectWorldbookDelta === 'boolean') {
       runtimeConfig.injectWorldbookDelta = body.injectWorldbookDelta;
     }
+    if (typeof body.regenerateMode === 'string') {
+      runtimeConfig.regenerateMode = normalizeRegenerateMode(body.regenerateMode);
+    }
 
     sessionPool.updateConfig({
       turnTimeoutSeconds: runtimeConfig.turnTimeoutSeconds,
       includeThoughts: runtimeConfig.includeThoughts,
       autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
       injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
+      regenerateMode: runtimeConfig.regenerateMode,
     });
 
     return res.json({ ok: true, config: { ...runtimeConfig } });
@@ -215,6 +221,7 @@ export async function init(router) {
     includeThoughts: runtimeConfig.includeThoughts,
     autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
     injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
+    regenerateMode: runtimeConfig.regenerateMode,
     useSandbox: true,
     log,
   });

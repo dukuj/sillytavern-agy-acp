@@ -388,7 +388,13 @@ export class AcpClient extends EventEmitter {
     this.sessionId = null;
     this.currentModel = null;
     this.supportsSessionClose = false;
+    this.supportsSessionFork = false;
     this.supportsSystemPromptAppend = false;
+    /** @type {boolean | null} */
+    this.supportsImagePrompt = null;
+    /** @type {boolean | null} */
+    this.supportsAudioPrompt = null;
+    this.availableCommands = [];
     this.availableModels = [];
     this.contextWindow = null;
     this.tier = null;
@@ -487,10 +493,25 @@ export class AcpClient extends EventEmitter {
       initResult?._meta?.antigravity?.systemPrompt?.append ||
       initResult?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append,
     );
-    this.supportsSessionClose = Boolean(
-      initResult?.agentCapabilities?.sessionCapabilities?.close ||
-      initResult?.agentCapabilities?.session_capabilities?.close,
-    );
+    const sessionCaps =
+      initResult?.agentCapabilities?.sessionCapabilities ||
+      initResult?.agentCapabilities?.session_capabilities ||
+      {};
+    this.supportsSessionClose = Boolean(sessionCaps.close);
+    this.supportsSessionFork = Boolean(sessionCaps.fork);
+
+    const promptCaps =
+      initResult?.agentCapabilities?.promptCapabilities ||
+      initResult?.agentCapabilities?.prompt_capabilities ||
+      null;
+    if (promptCaps && typeof promptCaps === 'object') {
+      if (typeof promptCaps.image === 'boolean') {
+        this.supportsImagePrompt = promptCaps.image;
+      }
+      if (typeof promptCaps.audio === 'boolean') {
+        this.supportsAudioPrompt = promptCaps.audio;
+      }
+    }
 
     this.log('INFO', 'acp_initialized', {
       chatKey: this.chatKey,
@@ -498,6 +519,9 @@ export class AcpClient extends EventEmitter {
       agentVersion: initResult?.agentInfo?.version || 'unknown',
       supportsSystemPromptAppend: this.supportsSystemPromptAppend,
       supportsSessionClose: this.supportsSessionClose,
+      supportsSessionFork: this.supportsSessionFork,
+      supportsImagePrompt: this.supportsImagePrompt,
+      supportsAudioPrompt: this.supportsAudioPrompt,
     });
 
     return initResult;
@@ -586,15 +610,59 @@ export class AcpClient extends EventEmitter {
   }
 
   /**
+   * 从指定会话（默认当前会话）分叉出一个新的独立 ACP 会话（继承上下文与云端前缀缓存）。
+   * @param {string} [sourceSessionId]
+   * @returns {Promise<string>} 新分叉出的 sessionId
+   */
+  async forkSession(sourceSessionId = this.sessionId) {
+    if (!sourceSessionId) {
+      throw new Error('Cannot fork ACP session: no source sessionId');
+    }
+    const result = await this.request(
+      'session/fork',
+      {
+        sessionId: sourceSessionId,
+        cwd: this.cwd,
+        mcpServers: [],
+      },
+      60_000,
+    );
+    if (!result?.sessionId) {
+      throw new Error('ACP session/fork did not return a sessionId');
+    }
+    this.log('INFO', 'acp_session_forked', {
+      chatKey: this.chatKey,
+      sourceSessionId,
+      newSessionId: result.sessionId,
+    });
+    return result.sessionId;
+  }
+
+  /**
+   * 关闭指定 sessionId（不影响子进程与其他会话）。
+   * @param {string} targetSessionId
+   */
+  async closeSession(targetSessionId) {
+    if (!targetSessionId || !this.supportsSessionClose || !this.isAlive()) return;
+    try {
+      await this.request('session/close', { sessionId: targetSessionId }, 3000);
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
    * 发送单轮 `session/prompt`，流式收集 `session/update` 增量并处理超时与客户端中断。
+   * 支持标准 ACP 多模态 `ContentBlock[]`（text / image / audio）。
    * @param {string} userText
    * @param {object} [options]
+   * @param {Array<{type: string, mimeType?: string, data?: string, text?: string}>} [options.mediaBlocks]
    * @param {(deltaText: string) => void} [options.onChunk]
    * @param {number} [options.timeoutMs]
    * @param {boolean} [options.includeThoughts]
    * @param {AbortSignal} [options.signal]
    */
-  async prompt(userText, { onChunk, timeoutMs = 300_000, includeThoughts, signal } = {}) {
+  async prompt(userText, { mediaBlocks = [], onChunk, timeoutMs = 300_000, includeThoughts, signal } = {}) {
     if (!this.sessionId) {
       throw new Error('ACP session is not initialized');
     }
@@ -632,10 +700,42 @@ export class AcpClient extends EventEmitter {
       },
     };
 
+    const promptBlocks = [];
+    if (typeof userText === 'string' && userText.length > 0) {
+      promptBlocks.push({ type: 'text', text: userText });
+    }
+    let droppedUnsupportedMedia = 0;
+    if (Array.isArray(mediaBlocks) && mediaBlocks.length > 0) {
+      for (const block of mediaBlocks) {
+        if (!block || typeof block !== 'object') continue;
+        if (block.type === 'image' && this.supportsImagePrompt === false) {
+          droppedUnsupportedMedia += 1;
+          continue;
+        }
+        if (block.type === 'audio' && this.supportsAudioPrompt === false) {
+          droppedUnsupportedMedia += 1;
+          continue;
+        }
+        promptBlocks.push(block);
+      }
+    }
+    if (droppedUnsupportedMedia > 0) {
+      this.log('WARN', 'acp_media_dropped_unsupported', {
+        chatKey: this.chatKey,
+        sessionId: this.sessionId,
+        droppedUnsupportedMedia,
+        supportsImagePrompt: this.supportsImagePrompt,
+        supportsAudioPrompt: this.supportsAudioPrompt,
+      });
+    }
+    if (promptBlocks.length === 0) {
+      promptBlocks.push({ type: 'text', text: ' ' });
+    }
+
     const rpcId = this.nextId++;
     const rpcPromise = this.#sendRpcWithId(rpcId, 'session/prompt', {
       sessionId: this.sessionId,
-      prompt: [{ type: 'text', text: userText }],
+      prompt: promptBlocks,
     });
 
     let turnTimer = null;
@@ -1035,8 +1135,23 @@ export class AcpClient extends EventEmitter {
         }
         break;
       }
+      case 'available_commands_update': {
+        const cmds = Array.isArray(update.availableCommands)
+          ? update.availableCommands
+          : Array.isArray(update.available_commands)
+            ? update.available_commands
+            : [];
+        this.availableCommands = cmds
+          .map((c) => (typeof c === 'string' ? c : c?.name))
+          .filter(Boolean);
+        this.log('INFO', 'acp_available_commands', {
+          chatKey: this.chatKey,
+          sessionId: this.sessionId,
+          commands: this.availableCommands,
+        });
+        break;
+      }
       case 'config_option_update':
-      case 'available_commands_update':
       case 'session_info_update':
         break;
       default:
