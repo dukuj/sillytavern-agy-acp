@@ -1,13 +1,43 @@
-// ACP 会话池：按 chatKey 折叠消息并复用会话，支持动态世界书增量注入、历史修改自愈重建、单账号串行队列与用量统计
+// ACP 会话池：死保会话缓存防深度注入误杀、段落级去重世界书增量注入、同预设切卡隔离与耗额异常诊断
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
 import { AcpClient, DEFAULT_AGY_PATH } from './acp.js';
 
 const PREFERRED_TOOL_TEXT_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
+const MAX_DELTA_SEGMENT_CHARS = 4000;
+const MAX_DELTA_TOTAL_CHARS = 6000;
 
 function sha256Short(text) {
   return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
+}
+
+/**
+ * 归一化段落文本以忽略常见动态时间戳/秒数微变，避免因 `{{time}}` 等宏把旧设定误判为新世界书。
+ * @param {string} text
+ */
+function normalizeParagraphForFingerprint(text) {
+  return String(text || '')
+    .replace(/\b\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\b/g, '<DATE>')
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, '<TIME>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitIntoParagraphs(text) {
+  return String(text || '')
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 8);
+}
+
+function longestCommonPrefixLength(a, b) {
+  const max = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < max && a.charCodeAt(i) === b.charCodeAt(i)) {
+    i++;
+  }
+  return i;
 }
 
 /**
@@ -39,7 +69,6 @@ export function extractTextContent(content, toolCalls = undefined) {
     return text;
   }
 
-  // 展开历史楼层中的单字符串输出封装型 tool_calls（如 submit_story_output / izumi_content）
   if (Array.isArray(toolCalls) && toolCalls.length > 0) {
     const extracted = [];
     for (const tc of toolCalls) {
@@ -64,7 +93,7 @@ export function extractTextContent(content, toolCalls = undefined) {
           if (found) extracted.push(found);
         }
       } catch {
-        // 非标准 JSON 忽略
+        // ignore
       }
     }
     if (extracted.length > 0) {
@@ -76,23 +105,40 @@ export function extractTextContent(content, toolCalls = undefined) {
 }
 
 /**
- * 按规格计算会话键：sha256(messages[0].content.slice(0, 512) + '|' + messages[0].role) 前 16 位十六进制。
+ * 计算会话键：兼顾首条消息前 512 字符与「首条 user 之前的角色开场白（如有）」，
+ * 既保证同一对话跨百轮恒定不变，又防止同一套预设切换不同角色卡时串台。
  * @param {Array<{role?: string, content?: unknown, tool_calls?: Array<any>}>} messages
  * @returns {string}
  */
 export function computeChatKey(messages) {
   const first = messages[0] || { role: '', content: '' };
-  const contentSlice = extractTextContent(first.content, first.tool_calls).slice(0, 512);
+  const contentSlice = normalizeParagraphForFingerprint(
+    extractTextContent(first.content, first.tool_calls).slice(0, 512),
+  );
   const role = String(first.role || '');
-  return crypto
-    .createHash('sha256')
-    .update(`${contentSlice}|${role}`, 'utf8')
-    .digest('hex')
-    .slice(0, 16);
+
+  // 查找第一条 user 之前的开场白（Opening Greeting 在整场聊天中位置与内容恒定）
+  let openingGreetingSlice = '';
+  for (let i = 0; i < messages.length; i++) {
+    const r = messages[i]?.role;
+    if (r === 'user') break;
+    if (r === 'assistant') {
+      openingGreetingSlice = normalizeParagraphForFingerprint(
+        extractTextContent(messages[i].content, messages[i].tool_calls).slice(0, 256),
+      );
+      break;
+    }
+  }
+
+  const seed = openingGreetingSlice
+    ? `${contentSlice}|${role}|${openingGreetingSlice}`
+    : `${contentSlice}|${role}`;
+
+  return crypto.createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 16);
 }
 
 /**
- * 解析消息结构，提取目标 user、所有 system 片段以及历史 user 指纹（用于检测改楼层/切分支与增量世界书）。
+ * 解析消息结构，提取目标 user、所有 system 片段、历史指纹及异常后处理诊断。
  * @param {Array<{role?: string, content?: unknown, tool_calls?: Array<any>}>} messages
  */
 export function analyzeMessages(messages) {
@@ -104,7 +150,6 @@ export function analyzeMessages(messages) {
     }
   }
 
-  // 若末尾无 user（例如极少数仅含 system/assistant/tool 的续写请求），跳过 role==='tool' 回执找到最后一条非 tool 消息
   let targetIndex = lastUserIndex;
   if (targetIndex < 0) {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -119,7 +164,7 @@ export function analyzeMessages(messages) {
   }
 
   const targetMsg = targetIndex >= 0 ? messages[targetIndex] : null;
-  const userText = targetMsg ? extractTextContent(targetMsg.content, targetMsg.tool_calls) : '';
+  const rawUserText = targetMsg ? extractTextContent(targetMsg.content, targetMsg.tool_calls) : '';
 
   const systemSegments = [];
   const priorDialogueParts = [];
@@ -138,10 +183,14 @@ export function analyzeMessages(messages) {
       const label = msg.role === 'assistant' ? 'Assistant' : 'User';
       priorDialogueParts.push(`${label}: ${text}`);
       if (msg.role === 'user') {
-        priorUserHashes.push(sha256Short(text));
+        priorUserHashes.push(sha256Short(normalizeParagraphForFingerprint(text)));
       }
     }
   }
+
+  // 检测酒馆是否开启了 `Single user message`（把数万字全部压进唯一一条 user 消息，无任何 system）
+  const isSingleMergedUserMessage =
+    systemSegments.length === 0 && messages.length === 1 && rawUserText.length > 4000;
 
   let systemPrompt = systemSegments.join('\n');
   if (priorDialogueParts.length > 0) {
@@ -150,19 +199,15 @@ export function analyzeMessages(messages) {
   }
 
   return {
-    userText,
-    userHash: sha256Short(userText),
+    userText: rawUserText,
+    userHash: sha256Short(normalizeParagraphForFingerprint(rawUserText)),
     systemSegments,
     systemPrompt,
     priorUserHashes,
+    isSingleMergedUserMessage,
   };
 }
 
-/**
- * 保留向后兼容导出的折叠函数。
- * @param {Array<{role?: string, content?: unknown, tool_calls?: Array<any>}>} messages
- * @param {boolean} hasLiveSession
- */
 export function foldMessages(messages, hasLiveSession) {
   const analyzed = analyzeMessages(messages);
   if (hasLiveSession) {
@@ -179,6 +224,8 @@ export class SessionPool {
    * @param {number} [options.idleTimeoutMs]
    * @param {number} [options.turnTimeoutMs]
    * @param {boolean} [options.includeThoughts]
+   * @param {boolean} [options.autoRebuildOnEdit]
+   * @param {boolean} [options.injectWorldbookDelta]
    * @param {boolean} [options.useSandbox]
    * @param {(level: string, event: string, meta?: object) => void} [options.log]
    */
@@ -188,6 +235,9 @@ export class SessionPool {
     this.idleTimeoutMs = options.idleTimeoutMs ?? 30 * 60 * 1000;
     this.turnTimeoutMs = options.turnTimeoutMs ?? 300 * 1000;
     this.includeThoughts = Boolean(options.includeThoughts);
+    // 默认关闭前文微变自动销毁重建，防止酒馆深度注入（@Depth）与提示词正则误杀 6 万字缓存
+    this.autoRebuildOnEdit = Boolean(options.autoRebuildOnEdit);
+    this.injectWorldbookDelta = options.injectWorldbookDelta !== false;
     this.useSandbox = options.useSandbox !== false;
     this.log = options.log || (() => {});
 
@@ -195,13 +245,18 @@ export class SessionPool {
     this.sessions = new Map();
     /** @type {Map<string, Promise<unknown>>} */
     this.chatQueues = new Map();
-    /** @type {Promise<unknown>} 单账号全局串行锁 */
+    /** @type {Promise<unknown>} */
     this.globalQueue = Promise.resolve();
     this.disposed = false;
 
     this.latestTier = null;
+    /** @type {Array<{ts: string, code: string, message: string}>} */
+    this.warnings = [];
+    this.lastTurnMetrics = null;
     this.totals = {
       turns: 0,
+      reusedTurns: 0,
+      rebuiltTurns: 0,
       inputTokens: 0,
       outputTokens: 0,
       cachedReadTokens: 0,
@@ -219,8 +274,28 @@ export class SessionPool {
   }
 
   /**
-   * 运行期动态调整超时与思考流设置（无需重启 SillyTavern）。
-   * @param {{ turnTimeoutSeconds?: number, includeThoughts?: boolean }} patch
+   * 记录耗额诊断告警（去重保留最近 5 条，供前端面板直接提示用户优化设置）。
+   * @param {string} code
+   * @param {string} message
+   */
+  addWarning(code, message) {
+    const existingIdx = this.warnings.findIndex((w) => w.code === code);
+    const item = { ts: new Date().toISOString(), code, message };
+    if (existingIdx >= 0) {
+      this.warnings.splice(existingIdx, 1);
+    }
+    this.warnings.unshift(item);
+    if (this.warnings.length > 5) {
+      this.warnings.length = 5;
+    }
+  }
+
+  clearWarnings() {
+    this.warnings = [];
+  }
+
+  /**
+   * 运行期动态调整配置（无需重启 SillyTavern）。
    */
   updateConfig(patch = {}) {
     if (typeof patch.turnTimeoutSeconds === 'number' && Number.isFinite(patch.turnTimeoutSeconds)) {
@@ -233,9 +308,17 @@ export class SessionPool {
         entry.client.includeThoughts = patch.includeThoughts;
       }
     }
+    if (typeof patch.autoRebuildOnEdit === 'boolean') {
+      this.autoRebuildOnEdit = patch.autoRebuildOnEdit;
+    }
+    if (typeof patch.injectWorldbookDelta === 'boolean') {
+      this.injectWorldbookDelta = patch.injectWorldbookDelta;
+    }
     this.log('INFO', 'session_pool_config_updated', {
       turnTimeoutSeconds: Math.round(this.turnTimeoutMs / 1000),
       includeThoughts: this.includeThoughts,
+      autoRebuildOnEdit: this.autoRebuildOnEdit,
+      injectWorldbookDelta: this.injectWorldbookDelta,
     });
   }
 
@@ -268,15 +351,6 @@ export class SessionPool {
     });
   }
 
-  /**
-   * 执行一轮对话（同一 chatKey 严格排队，同时受单账号全局串行保护）。
-   * @param {object} params
-   * @param {Array<{role?: string, content?: unknown, tool_calls?: Array<any>}>} params.messages
-   * @param {string} params.model
-   * @param {(info: {chatKey: string, sessionId: string, reused: boolean, rebuilt: boolean}) => void} [params.onStart]
-   * @param {(deltaText: string) => void} [params.onChunk]
-   * @param {AbortSignal} [params.signal]
-   */
   runChatTurn({ messages, model, onStart, onChunk, signal }) {
     if (this.disposed) {
       return Promise.reject(new Error('SessionPool has been shut down'));
@@ -315,9 +389,6 @@ export class SessionPool {
     return nextChatChain;
   }
 
-  /**
-   * 回收超过空闲时限的会话：先 `session/close` 再彻底杀掉子进程树。
-   */
   async reapIdleSessions() {
     if (this.disposed) return;
     const now = Date.now();
@@ -341,9 +412,6 @@ export class SessionPool {
     }
   }
 
-  /**
-   * 返回脱敏后的会话池与累计用量状态（供 `/api/plugins/agy-acp/status` 查询）。
-   */
   getStats() {
     const items = [];
     for (const [chatKey, entry] of this.sessions) {
@@ -366,15 +434,16 @@ export class SessionPool {
       idleTimeoutMinutes: Math.round(this.idleTimeoutMs / 60_000),
       turnTimeoutSeconds: Math.round(this.turnTimeoutMs / 1000),
       includeThoughts: this.includeThoughts,
+      autoRebuildOnEdit: this.autoRebuildOnEdit,
+      injectWorldbookDelta: this.injectWorldbookDelta,
       tier: this.latestTier,
+      warnings: this.warnings,
+      lastTurnMetrics: this.lastTurnMetrics,
       totals: this.totals,
       sessions: items,
     };
   }
 
-  /**
-   * 插件退出时关闭全部活跃会话并清理所有子进程。
-   */
   async closeAll() {
     this.disposed = true;
     if (this.reapTimer) {
@@ -395,7 +464,7 @@ export class SessionPool {
     return next;
   }
 
-  #recordUsage(model, usage) {
+  #recordUsage(model, usage, { reused, rebuilt }) {
     if (!usage || typeof usage !== 'object') return;
     const input = Number(usage.inputTokens || 0);
     const output = Number(usage.outputTokens || 0);
@@ -404,11 +473,33 @@ export class SessionPool {
     const total = Number(usage.totalTokens || input + output);
 
     this.totals.turns += 1;
+    if (reused) this.totals.reusedTurns += 1;
+    if (rebuilt) this.totals.rebuiltTurns += 1;
     this.totals.inputTokens += input;
     this.totals.outputTokens += output;
     this.totals.cachedReadTokens += cached;
     this.totals.thoughtTokens += thought;
     this.totals.totalTokens += total;
+
+    const promptTotal = input + cached;
+    this.lastTurnMetrics = {
+      ts: new Date().toISOString(),
+      model: model || 'default',
+      reused,
+      rebuilt,
+      inputTokens: input,
+      cachedReadTokens: cached,
+      outputTokens: output,
+      thoughtTokens: thought,
+      cacheHitPercent: promptTotal > 0 ? Math.round((cached / promptTotal) * 1000) / 10 : 0,
+    };
+
+    if (thought >= 5000 || output >= 10000) {
+      this.addWarning(
+        'high_output_burn',
+        `最近一轮输出了 ${output.toLocaleString()} Token（含思考 ${thought.toLocaleString()}），输出单价远高于输入缓存。若掉额度过快，建议切到 -medium 或 -low 模型档位。`,
+      );
+    }
 
     const key = model || 'default';
     if (!this.totals.byModel[key]) {
@@ -430,19 +521,14 @@ export class SessionPool {
     bucket.totalTokens += total;
   }
 
-  /**
-   * 检测历史楼层是否发生编辑、删楼或分支切换（兼容测试脚本只发新 user 与 ST 重生成）。
-   */
   #hasHistoryDiverged(entry, analyzed) {
     const incomingPrior = analyzed.priorUserHashes;
     const recordedSent = entry.sentUserHashes;
 
-    // 测试脚本或极简客户端每次只传 [system, newUser]（priorUserHashes 为空）：保持复用不重建
     if (incomingPrior.length === 0) {
       return false;
     }
 
-    // 先核对所有前置 user 楼层指纹：若前文被修改，即使末尾 user 相同也必须重建会话
     const overlap = Math.min(incomingPrior.length, recordedSent.length);
     for (let i = 0; i < overlap; i++) {
       if (incomingPrior[i] !== recordedSent[i]) {
@@ -450,7 +536,6 @@ export class SessionPool {
       }
     }
 
-    // 前文完全一致且末尾 user 相同、前置数量一致，才是真正的「重新生成」
     if (
       analyzed.userText === entry.lastUserText &&
       incomingPrior.length === entry.priorUserCountAtLastTurn
@@ -458,12 +543,52 @@ export class SessionPool {
       return false;
     }
 
-    // 用户在酒馆中删楼或切到更短分支
     if (incomingPrior.length < entry.priorUserCountAtLastTurn) {
       return true;
     }
 
     return false;
+  }
+
+  /**
+   * 按段落级去重提取真正新增的小体积动态世界书片段，绝不重复注入带时间戳微变的大段主预设。
+   */
+  #extractWorldbookDelta(entry, systemSegments) {
+    const freshParagraphs = [];
+    let totalChars = 0;
+
+    for (const seg of systemSegments) {
+      for (const para of splitIntoParagraphs(seg)) {
+        const fp = sha256Short(normalizeParagraphForFingerprint(para));
+        if (entry.knownParagraphHashes.has(fp)) continue;
+        entry.knownParagraphHashes.add(fp);
+
+        // 单段超过 4000 字通常是合并后的大预设块被动态宏改写，跳过以防污染上下文
+        if (para.length > MAX_DELTA_SEGMENT_CHARS) {
+          continue;
+        }
+        totalChars += para.length;
+        freshParagraphs.push(para);
+      }
+    }
+
+    if (freshParagraphs.length === 0) {
+      return { text: '', count: 0 };
+    }
+
+    if (totalChars > MAX_DELTA_TOTAL_CHARS) {
+      this.log('WARN', 'worldbook_delta_too_large_skipped', {
+        chatKey: entry.chatKey,
+        paragraphs: freshParagraphs.length,
+        totalChars,
+      });
+      return { text: '', count: 0 };
+    }
+
+    return {
+      text: freshParagraphs.join('\n\n'),
+      count: freshParagraphs.length,
+    };
   }
 
   async #executeTurn(chatKey, messages, model, { onStart, onChunk, signal }) {
@@ -482,6 +607,14 @@ export class SessionPool {
 
     const startedAt = Date.now();
     const analyzed = analyzeMessages(messages);
+
+    if (analyzed.isSingleMergedUserMessage) {
+      this.addWarning(
+        'single_user_postprocessing',
+        '检测到酒馆将数万字设定合并成了单条 user 消息（无 system 分离），会严重破坏缓存并重复消耗额度！请到「插头图标 → 提示词后处理（Prompt Post-Processing）」改为 None 或 Merge contiguous roles。',
+      );
+    }
+
     let entry = this.sessions.get(chatKey);
     let rebuilt = false;
 
@@ -490,8 +623,8 @@ export class SessionPool {
       entry = undefined;
     }
 
-    // 检测到酒馆历史楼层被删除/编辑/切分支时，自动平滑重建会话，保证上下文同步
-    if (entry && this.#hasHistoryDiverged(entry, analyzed)) {
+    // 仅当用户显式开启 autoRebuildOnEdit 时才自动销毁重建；默认保留活会话死保缓存
+    if (entry && this.autoRebuildOnEdit && this.#hasHistoryDiverged(entry, analyzed)) {
       this.sessions.delete(chatKey);
       this.log('INFO', 'session_rebuilding_history_modified', {
         chatKey,
@@ -515,18 +648,39 @@ export class SessionPool {
         log: this.log,
       });
 
+      const knownParagraphHashes = new Set();
+      for (const seg of analyzed.systemSegments) {
+        for (const para of splitIntoParagraphs(seg)) {
+          knownParagraphHashes.add(sha256Short(normalizeParagraphForFingerprint(para)));
+        }
+      }
+
+      // 若首轮遇到 Single user message 超长单消息，将前部设定剥入 systemPrompt 便于后续复用缓存
+      let initialSystemPrompt = analyzed.systemPrompt;
+      let initialFirstTurnUser = analyzed.userText;
+      if (analyzed.isSingleMergedUserMessage && analyzed.userText.length > 4000) {
+        const splitPos = analyzed.userText.lastIndexOf('\n\n', analyzed.userText.length - 400);
+        if (splitPos > 2000) {
+          initialSystemPrompt = analyzed.userText.slice(0, splitPos);
+          initialFirstTurnUser = analyzed.userText.slice(splitPos + 2);
+        }
+      }
+
       const createdEntry = {
         chatKey,
         client,
         createdAt: Date.now(),
         lastActiveAt: Date.now(),
         lastUserText: null,
+        lastRawSingleUserText: null,
         priorUserCountAtLastTurn: 0,
         sentUserHashes: [...analyzed.priorUserHashes],
-        knownSystemSegments: new Set(analyzed.systemSegments.map((s) => s.trim()).filter(Boolean)),
+        knownParagraphHashes,
         turnCount: 0,
         busy: true,
         lastUsage: null,
+         pendingInitialUserOverride:
+          initialFirstTurnUser !== analyzed.userText ? initialFirstTurnUser : null,
       };
 
       const evictSelf = () => {
@@ -544,7 +698,7 @@ export class SessionPool {
 
       try {
         await client.start();
-        await client.newSession({ systemPrompt: analyzed.systemPrompt });
+        await client.newSession({ systemPrompt: initialSystemPrompt });
       } catch (err) {
         await client.close();
         if (this.useSandbox && process.platform !== 'win32') {
@@ -582,31 +736,45 @@ export class SessionPool {
       });
     }
 
-    // 复用会话时检测新触发的动态世界书（新增 system 片段），只增量附带一次，不破坏 KV Cache
-    let promptText = analyzed.userText;
-    let deltaWorldbookCount = 0;
-    if (reused) {
-      const freshSystemParts = [];
-      for (const seg of analyzed.systemSegments) {
-        const normalized = seg.trim();
-        if (!normalized || entry.knownSystemSegments.has(normalized)) continue;
-        entry.knownSystemSegments.add(normalized);
-        freshSystemParts.push(normalized);
+    let promptText = entry.pendingInitialUserOverride || analyzed.userText;
+    entry.pendingInitialUserOverride = null;
+
+    // 若用户在 Single user message 模式下连续对话，自动裁掉公共长前缀避免滚雪球重复发 8 万字
+    if (
+      reused &&
+      analyzed.isSingleMergedUserMessage &&
+      typeof entry.lastRawSingleUserText === 'string' &&
+      entry.lastRawSingleUserText.length > 3000
+    ) {
+      const commonLen = longestCommonPrefixLength(entry.lastRawSingleUserText, analyzed.userText);
+      if (commonLen > 3000 && commonLen < analyzed.userText.length) {
+        promptText = analyzed.userText.slice(commonLen).trim() || analyzed.userText.slice(-2000);
       }
-      if (freshSystemParts.length > 0) {
-        deltaWorldbookCount = freshSystemParts.length;
-        promptText = `[补充设定/动态世界书]\n${freshSystemParts.join('\n\n')}\n\n${analyzed.userText}`;
+    }
+
+    let deltaWorldbookCount = 0;
+    if (reused && this.injectWorldbookDelta && analyzed.systemSegments.length > 0) {
+      const delta = this.#extractWorldbookDelta(entry, analyzed.systemSegments);
+      if (delta.count > 0 && delta.text) {
+        deltaWorldbookCount = delta.count;
+        promptText = `[补充设定/动态世界书]\n${delta.text}\n\n${promptText}`;
         this.log('INFO', 'session_worldbook_delta_injected', {
           chatKey,
           sessionId: entry.client.sessionId,
-          deltaSegments: deltaWorldbookCount,
-          deltaChars: freshSystemParts.reduce((sum, s) => sum + s.length, 0),
+          deltaSegments: delta.count,
+          deltaChars: delta.text.length,
         });
       }
     }
 
     try {
       if (model) {
+        if (reused && entry.client.currentModel && entry.client.currentModel !== model) {
+          this.addWarning(
+            'model_switch_cache_miss',
+            `会话中途从 ${entry.client.currentModel} 切换到了 ${model}，跨模型无法共享云端 KV 缓存，本轮会重新预热上下文。`,
+          );
+        }
         await entry.client.setModel(model);
       }
 
@@ -628,6 +796,9 @@ export class SessionPool {
 
       entry.turnCount += 1;
       entry.lastUserText = analyzed.userText;
+      if (analyzed.isSingleMergedUserMessage) {
+        entry.lastRawSingleUserText = analyzed.userText;
+      }
       entry.priorUserCountAtLastTurn = analyzed.priorUserHashes.length;
       if (!isRegenerate) {
         entry.sentUserHashes = [...analyzed.priorUserHashes, analyzed.userHash];
@@ -635,7 +806,10 @@ export class SessionPool {
       entry.lastActiveAt = Date.now();
       entry.lastUsage = turnResult.usage;
 
-      this.#recordUsage(model || entry.client.currentModel || 'default', turnResult.usage);
+      this.#recordUsage(model || entry.client.currentModel || 'default', turnResult.usage, {
+        reused,
+        rebuilt,
+      });
 
       this.log('INFO', 'session_turn_completed', {
         chatKey,
@@ -645,6 +819,7 @@ export class SessionPool {
         isRegenerate,
         deltaWorldbookCount,
         model: model || entry.client.currentModel || 'default',
+        promptCharsSent: promptText.length,
         userChars: analyzed.userText.length,
         replyChars: turnResult.text.length,
         permissionDeniedCount: turnResult.permissionDeniedCount || 0,

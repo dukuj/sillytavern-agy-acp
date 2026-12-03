@@ -96,19 +96,11 @@ function normalizePathname(rawUrl = '/') {
 }
 
 function isModelsRoute(pathname) {
-  return (
-    pathname === '/v1/models' ||
-    pathname === '/models' ||
-    pathname === '/v1/chat/completions/models'
-  );
+  return pathname === '/models' || pathname.endsWith('/models');
 }
 
 function isChatCompletionsRoute(pathname) {
-  return (
-    pathname === '/v1/chat/completions' ||
-    pathname === '/chat/completions' ||
-    pathname === '/v1/chat/completions/chat/completions'
-  );
+  return pathname === '/chat/completions' || pathname.endsWith('/chat/completions');
 }
 
 /**
@@ -332,6 +324,10 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
       model,
       toolCount: body.tools.length,
     });
+    sessionPool.addWarning?.(
+      'background_tools_detected',
+      `检测到请求携带了 ${body.tools.length} 个工具调用定义，可能是开启了「函数调用」或有后台扩展（如记忆表/总结/神谕）在自动偷跑请求，会导致额度成倍消耗！建议关闭酒馆「函数调用」及后台自动生成插件。`,
+    );
   }
 
   // 监听 res.on('close') 且检查 !res.writableEnded，避免 Node 读完请求体即误触中止

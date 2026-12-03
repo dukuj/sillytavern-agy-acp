@@ -65,6 +65,25 @@
   opacity: 0.95;
 }
 
+.agy-acp-warn-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.agy-acp-warn-item {
+  margin-bottom: 4px;
+}
+
+.agy-acp-warn-item:last-child {
+  margin-bottom: 0;
+}
+
 .agy-acp-muted {
   font-size: 11px;
   opacity: 0.72;

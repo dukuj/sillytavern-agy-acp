@@ -1,8 +1,8 @@
-// SillyTavern 前端扩展：实时展示 AGY 官方 5h/周剩余额度进度条、订阅档位、会话缓存统计与一键控制面板
+// SillyTavern 前端扩展 v1.1.1：实时展示 AGY 官方 5h/周剩余额度、上一轮缓存命中率、耗额异常诊断与保缓存开关
 (() => {
   const EXT_KEY = 'agy_acp_ui';
   const API_BASE = '/api/plugins/agy-acp';
-  const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8770/v1/chat/completions';
+  const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8770/v1';
 
   const DEFAULT_UI_SETTINGS = {
     showChatBar: true,
@@ -155,6 +155,8 @@
     const groups = lastQuota?.groups || lastStatus?.quota?.groups || [];
     const gemini = findGroupSummary(groups, 'gemini');
     const claude = findGroupSummary(groups, 'claude');
+    const lastTurn = lastStatus?.pool?.lastTurnMetrics;
+    const warnCount = Array.isArray(lastStatus?.pool?.warnings) ? lastStatus.pool.warnings.length : 0;
 
     let metricsHtml = '';
     if (!lastStatus) {
@@ -187,12 +189,23 @@
             ` · 周 <span class="agy-acp-pct-${pctClass(pw)}">${formatPct(pw)}</span></span>`,
         );
       }
+      if (lastTurn) {
+        const hitPct = Number(lastTurn.cacheHitPercent || 0);
+        const hitTip = `上一轮输入: ${formatNumber(lastTurn.inputTokens)} | 缓存命中: ${formatNumber(lastTurn.cachedReadTokens)} | 输出: ${formatNumber(lastTurn.outputTokens)}（思考 ${formatNumber(lastTurn.thoughtTokens)}）`;
+        parts.push(
+          `<span class="agy-acp-pill-metric" title="${escapeHtml(hitTip)}">缓存 <span class="agy-acp-pct-${pctClass(hitPct)}">${hitPct}%</span></span>`,
+        );
+      }
       metricsHtml = parts.join('<span class="agy-acp-muted">|</span>');
     }
 
     const tierHtml = tierName
       ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>`
       : '';
+    const warnHtml =
+      warnCount > 0
+        ? `<span class="agy-acp-badge off" title="存在 ${warnCount} 条耗额优化提示，请打开扩展栏 AGY ACP 面板查看">提示 ${warnCount}</span>`
+        : '';
 
     bar.innerHTML = `
       <div class="agy-acp-bar-left">
@@ -200,12 +213,13 @@
         <strong>AGY</strong>
         ${tierHtml}
         ${metricsHtml}
+        ${warnHtml}
       </div>
       <div class="agy-acp-bar-actions">
         <button type="button" class="agy-acp-icon-btn" id="agy-acp-bar-refresh" title="刷新 AGY 官方额度（0 Token 消耗）">
           <i class="fa-solid fa-rotate ${isFetchingQuota ? 'agy-acp-spin' : ''}"></i>
         </button>
-        <button type="button" class="agy-acp-icon-btn" id="agy-acp-bar-reset" title="重置全部 AGY ACP 活跃会话">
+        <button type="button" class="agy-acp-icon-btn" id="agy-acp-bar-reset" title="手动重置全部 AGY ACP 会话（改完前文或切大预设时点此同步）">
           <i class="fa-solid fa-broom"></i>
         </button>
       </div>
@@ -221,6 +235,7 @@
 
   function renderPanel() {
     const statusBadgeEl = document.getElementById('agy-acp-header-meta');
+    const warnBox = document.getElementById('agy-acp-warn-container');
     const quotaBox = document.getElementById('agy-acp-quota-box');
     const statsBox = document.getElementById('agy-acp-stats-box');
     const sessionsBox = document.getElementById('agy-acp-sessions-box');
@@ -233,8 +248,29 @@
         const running = Boolean(lastStatus.running);
         const tierName = lastStatus?.tier?.name || lastQuota?.tier?.name || '';
         statusBadgeEl.innerHTML =
-          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.0')}` : '未运行'}</span>` +
+          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.1')}` : '未运行'}</span>` +
           (tierName ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>` : '');
+      }
+    }
+
+    const warnings = lastStatus?.pool?.warnings || [];
+    if (warnBox) {
+      if (warnings.length === 0) {
+        warnBox.innerHTML = '';
+      } else {
+        warnBox.innerHTML = `
+          <div class="agy-acp-warn-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+              <strong>省额度 / 缓存诊断提示</strong>
+              <button type="button" class="agy-acp-btn" id="agy-acp-btn-clear-warn" style="padding:2px 6px;font-size:11px;">知道了</button>
+            </div>
+            ${warnings.map((w) => `<div class="agy-acp-warn-item">· ${escapeHtml(w.message)}</div>`).join('')}
+          </div>
+        `;
+        document.getElementById('agy-acp-btn-clear-warn')?.addEventListener('click', async () => {
+          await apiPost('/reset', { clearWarnings: true }).catch(() => {});
+          await refreshStatus();
+        });
       }
     }
 
@@ -298,21 +334,23 @@
     }
 
     const pool = lastStatus?.pool;
-    const totals = pool?.totals || { turns: 0, inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, totalTokens: 0 };
+    const totals = pool?.totals || { turns: 0, reusedTurns: 0, inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, thoughtTokens: 0 };
+    const lastTurn = pool?.lastTurnMetrics;
     if (statsBox) {
       const denom = (totals.inputTokens || 0) + (totals.cachedReadTokens || 0);
       const cacheRate = denom > 0 ? `${Math.round((totals.cachedReadTokens / denom) * 100)}%` : '0%';
+      const lastHitTxt = lastTurn ? `${lastTurn.cacheHitPercent}% (${lastTurn.reused ? '复用' : '首轮'})` : '--';
       statsBox.innerHTML = `
         <div class="agy-acp-stat-card">
-          <div class="agy-acp-stat-label">活跃 ACP 会话</div>
-          <div class="agy-acp-stat-val">${pool ? pool.activeSessions : 0} 个</div>
+          <div class="agy-acp-stat-label">活跃会话 / 复用轮数</div>
+          <div class="agy-acp-stat-val">${pool ? pool.activeSessions : 0} 个 · ${totals.reusedTurns || 0}/${totals.turns || 0} 轮</div>
         </div>
         <div class="agy-acp-stat-card">
-          <div class="agy-acp-stat-label">本次启动轮次</div>
-          <div class="agy-acp-stat-val">${totals.turns || 0} 轮</div>
+          <div class="agy-acp-stat-label">上一轮缓存命中率</div>
+          <div class="agy-acp-stat-val">${escapeHtml(lastHitTxt)}</div>
         </div>
         <div class="agy-acp-stat-card">
-          <div class="agy-acp-stat-label">缓存命中 (cachedRead)</div>
+          <div class="agy-acp-stat-label">累计缓存读取 (cachedRead)</div>
           <div class="agy-acp-stat-val">${formatNumber(totals.cachedReadTokens)} (${cacheRate})</div>
         </div>
         <div class="agy-acp-stat-card">
@@ -325,7 +363,7 @@
     if (sessionsBox) {
       const list = pool?.sessions || [];
       if (list.length === 0) {
-        sessionsBox.innerHTML = '<div class="agy-acp-muted">当前无活跃 ACP 会话（发送消息后自动建立并复用）。</div>';
+        sessionsBox.innerHTML = '<div class="agy-acp-muted">当前无活跃 ACP 会话（发送消息后自动建立并持续复用吃缓存）。</div>';
       } else {
         sessionsBox.innerHTML = list
           .map((s) => {
@@ -353,17 +391,20 @@
       }
     }
 
-    // 同步服务端运行期配置到表单控件
     const srvCfg = lastStatus?.config;
     if (srvCfg) {
       const timeoutInput = document.getElementById('agy-acp-timeout-sec');
       const thoughtsChk = document.getElementById('agy-acp-include-thoughts');
       const inlineErrChk = document.getElementById('agy-acp-inline-errors');
+      const wbDeltaChk = document.getElementById('agy-acp-wb-delta');
+      const autoRebuildChk = document.getElementById('agy-acp-auto-rebuild');
       if (timeoutInput && document.activeElement !== timeoutInput) {
         timeoutInput.value = String(srvCfg.turnTimeoutSeconds ?? 300);
       }
       if (thoughtsChk) thoughtsChk.checked = Boolean(srvCfg.includeThoughts);
       if (inlineErrChk) inlineErrChk.checked = srvCfg.inlineErrors !== false;
+      if (wbDeltaChk) wbDeltaChk.checked = srvCfg.injectWorldbookDelta !== false;
+      if (autoRebuildChk) autoRebuildChk.checked = Boolean(srvCfg.autoRebuildOnEdit);
     }
 
     renderChatBar();
@@ -434,7 +475,8 @@
   }
 
   function quickFillBridgeEndpoint() {
-    const url = lastStatus?.bridgeUrl || DEFAULT_BRIDGE_URL;
+    const rawUrl = lastStatus?.bridgeUrl || DEFAULT_BRIDGE_URL;
+    const url = rawUrl.replace(/\/chat\/completions\/?$/i, '');
     const $mainApi = window.jQuery?.('#main_api');
     const $source = window.jQuery?.('#chat_completion_source');
     const $customUrl = window.jQuery?.('#custom_api_url_text');
@@ -449,7 +491,6 @@
       $customUrl.val(url).trigger('input').trigger('change');
     }
 
-    // 顺手检查是否误开了 Function Calling 并给提示
     const fcOn = window.jQuery?.('#openai_function_calling')?.prop('checked');
     setTimeout(() => {
       window.jQuery?.('#api_button_openai')?.trigger('click');
@@ -458,7 +499,7 @@
     notify(
       'success',
       fcOn
-        ? `已填入 ${url} 并触发连接（检测到开启了函数调用，如非输出封装预设建议关闭以防空回）。`
+        ? `已填入 ${url} 并触发连接（检测到开启了函数调用，如非输出封装预设建议关闭以防偷跑耗额）。`
         : `已填入 ${url} 并触发连接。`,
     );
   }
@@ -492,6 +533,8 @@
           <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
+          <div id="agy-acp-warn-container"></div>
+
           <div class="agy-acp-section">
             <div class="agy-acp-section-head">
               <span class="agy-acp-section-title">官方实时剩余额度</span>
@@ -526,15 +569,23 @@
 
           <div class="agy-acp-section">
             <div class="agy-acp-section-head">
-              <span class="agy-acp-section-title">界面与桥接参数</span>
+              <span class="agy-acp-section-title">省流保缓存与桥接参数</span>
             </div>
             <label class="checkbox_label" for="agy-acp-show-chatbar">
               <input id="agy-acp-show-chatbar" type="checkbox" ${uiSettings.showChatBar ? 'checked' : ''} />
-              <span>在聊天输入框上方显示轻量额度条</span>
+              <span>在聊天输入框上方显示轻量额度与缓存命中条</span>
             </label>
             <label class="checkbox_label" for="agy-acp-auto-refresh">
               <input id="agy-acp-auto-refresh" type="checkbox" ${uiSettings.autoRefreshAfterGen ? 'checked' : ''} />
               <span>每次对话结束后自动同步状态与额度（60 秒防抖）</span>
+            </label>
+            <label class="checkbox_label" for="agy-acp-wb-delta">
+              <input id="agy-acp-wb-delta" type="checkbox" checked />
+              <span>增量补充新触发的绿灯世界书段落（自动过滤时间微变与超大块）</span>
+            </label>
+            <label class="checkbox_label" for="agy-acp-auto-rebuild">
+              <input id="agy-acp-auto-rebuild" type="checkbox" />
+              <span>检测前文变动自动销毁重建会话（深度注入预设切勿勾选，改楼层后请手动点扫帚重置）</span>
             </label>
             <label class="checkbox_label" for="agy-acp-inline-errors">
               <input id="agy-acp-inline-errors" type="checkbox" checked />
@@ -574,6 +625,14 @@
       const cfg = getUiSettings();
       cfg.autoRefreshAfterGen = Boolean(e.target.checked);
       saveUiSettings();
+    });
+
+    document.getElementById('agy-acp-wb-delta')?.addEventListener('change', (e) => {
+      pushServerConfig({ injectWorldbookDelta: Boolean(e.target.checked) });
+    });
+
+    document.getElementById('agy-acp-auto-rebuild')?.addEventListener('change', (e) => {
+      pushServerConfig({ autoRebuildOnEdit: Boolean(e.target.checked) });
     });
 
     document.getElementById('agy-acp-inline-errors')?.addEventListener('change', (e) => {
