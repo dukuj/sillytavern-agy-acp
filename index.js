@@ -13,7 +13,7 @@ import {
 import { createBridgeServer } from './bridge.js';
 import { normalizeRegenerateMode, SessionPool } from './sessions.js';
 
-const PLUGIN_VERSION = '1.2.0';
+const PLUGIN_VERSION = '1.3.0';
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(PLUGIN_DIR, 'agy-acp.log');
 const WORKSPACES_ROOT = path.join(PLUGIN_DIR, 'workspaces');
@@ -144,7 +144,7 @@ export async function init(router) {
   // 代理模式：适用于 SillyTavern 在 Alpine Docker 内、standalone.js 跑在宿主机的场景
   if (UPSTREAM_URL && !enableUserAccounts) {
     const parsedUpstream = new URL(UPSTREAM_URL);
-    const allowedHosts = new Set(['127.0.0.1', 'localhost', 'host.docker.internal']);
+    const allowedHosts = new Set(['127.0.0.1', 'localhost', 'host.docker.internal', 'agy-acp-bridge']);
     if (!allowedHosts.has(parsedUpstream.hostname)) {
       log('ERROR', 'upstream_host_forbidden', { upstream: UPSTREAM_URL });
       pluginState = {

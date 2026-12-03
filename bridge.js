@@ -1,6 +1,7 @@
 // OpenAI 兼容 HTTP 桥：监听 127.0.0.1:8770，提供 SSE 10 秒心跳、单字符串输出封装 tool_calls 自动打包与楼层内报错展示
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { renderWebConsoleHtml } from './web-ui.js';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const PREFERRED_WRAPPER_NAMES = new Set([
@@ -194,13 +195,15 @@ function buildEmptyReplyNotice(result) {
 export function createBridgeServer({
   host = '127.0.0.1',
   port = 8770,
+  allowDockerBind = false,
   sessionPool,
   getModels,
   getRuntimeOptions = () => ({ inlineErrors: true, heartbeatMs: 10_000 }),
   adminHandlers = null,
   log = () => {},
 }) {
-  if (host !== '127.0.0.1' && host !== 'localhost') {
+  const isLoopback = host === '127.0.0.1' || host === 'localhost';
+  if (!isLoopback && !(allowDockerBind && host === '0.0.0.0')) {
     throw new Error(`Security violation: bridge server must bind strictly to 127.0.0.1 (got "${host}")`);
   }
 
@@ -248,8 +251,28 @@ export function createBridgeServer({
     }
 
     if (adminHandlers) {
+      if (method === 'GET' && pathname === '/') {
+        const html = renderWebConsoleHtml();
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html, 'utf8'),
+          'Cache-Control': 'no-store',
+        });
+        res.end(html);
+        return;
+      }
       if (method === 'GET' && pathname === '/admin/status' && typeof adminHandlers.getStatus === 'function') {
         sendJson(res, 200, await adminHandlers.getStatus());
+        return;
+      }
+      if (method === 'GET' && pathname === '/admin/doctor' && typeof adminHandlers.getDoctor === 'function') {
+        sendJson(res, 200, await adminHandlers.getDoctor());
+        return;
+      }
+      if (method === 'GET' && pathname === '/admin/logs' && typeof adminHandlers.getLogs === 'function') {
+        const parsed = new URL(req.url || '/admin/logs', 'http://127.0.0.1');
+        const limit = Math.max(5, Math.min(200, Number(parsed.searchParams.get('limit') || 35)));
+        sendJson(res, 200, await adminHandlers.getLogs({ limit }));
         return;
       }
       if (method === 'GET' && pathname === '/admin/quota' && typeof adminHandlers.getQuota === 'function') {

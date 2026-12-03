@@ -1,4 +1,4 @@
-# sillytavern-agy-acp (`v1.2.0`)
+# sillytavern-agy-acp (`v1.3.0`)
 
 一个**零第三方依赖**的 SillyTavern（酒馆）双栖扩展仓库（**服务端插件 + 配套前端额度与控制台扩展**）：通过 Google Antigravity CLI（`agy`）官方内置的 **ACP（Agent Client Protocol）** stdio JSON-RPC 协议，将本机已登录的 `agy` 暴露为仅限回环地址（`127.0.0.1:8770`）访问的 OpenAI 兼容端点，并在酒馆前端直接显示官方 5 小时 / 每周剩余额度进度条与重置倒计时。
 
@@ -46,7 +46,38 @@ sillytavern-agy-acp/
 
 ---
 
-## 安装教程（两步装完服务端 + 前端面板）
+## 一键安装（全平台：Windows / Linux / VPS / Docker）
+
+### 方式 A：Linux / macOS / VPS 一键安装（自动配置 systemd 后台守护）
+```bash
+curl -fsSL https://raw.githubusercontent.com/dukuj/sillytavern-agy-acp/main/install.sh | bash
+```
+
+### 方式 B：Windows 一键安装（PowerShell）
+```powershell
+irm https://raw.githubusercontent.com/dukuj/sillytavern-agy-acp/main/install.ps1 | iex
+```
+
+### 方式 C：Docker 双容器开箱即用（官方 Alpine 酒馆 + Debian 桥接，宿主机无需装 Node/agy）
+```bash
+git clone https://github.com/dukuj/sillytavern-agy-acp.git
+cd sillytavern-agy-acp
+docker compose -f docker/docker-compose.example.yml up -d --build
+docker exec -it agy-acp-bridge agy   # 首次登录授权
+```
+酒馆内端点直接填 `http://agy-acp-bridge:8770/v1`，本机访问 `http://127.0.0.1:8770/` 即可打开内置 Web 控制台（含实时额度、一键体检 Doctor、日志查看与热调参）。
+
+### 命令行运维工具（`manage.mjs`）
+```bash
+node manage.mjs doctor   # 一键体检（Node、agy 登录态、模型、桥接与 Docker 连通性）
+node manage.mjs status   # 查看活跃会话与缓存统计
+node manage.mjs logs     # 格式化查看最近脱敏日志
+node manage.mjs update   # 一键拉取更新并自动重启 systemd 服务
+```
+
+---
+
+## 安装教程（手动安装服务端 + 前端面板）
 
 ### 前置条件
 

@@ -1,0 +1,48 @@
+# 双容器开箱即用编排：官方 Alpine 酒馆 + Debian AGY ACP 桥接（无需宿主机装 Node/agy，无需 --network host）
+# 使用步骤：
+# 1. 启动编排：docker compose -f docker/docker-compose.example.yml up -d --build
+# 2. 首次登录 agy：docker exec -it agy-acp-bridge agy
+# 3. 酒馆自定义 OpenAI 端点填：http://agy-acp-bridge:8770/v1
+# 4. 本机看 Web 控制台：http://127.0.0.1:8770/
+
+services:
+  agy-acp-bridge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.bridge
+    container_name: agy-acp-bridge
+    restart: unless-stopped
+    # 仅绑定宿主机 127.0.0.1 供本机查看 Web 控制台，严禁暴露到 0.0.0.0 公网！
+    ports:
+      - "127.0.0.1:8770:8770"
+    environment:
+      - AGY_ACP_VIRTUAL_WORKSPACE=1
+      - AGY_ACP_REGENERATE_MODE=auto
+      - AGY_ACP_FETCH_REMOTE_IMAGES=1
+    volumes:
+      # 持久化 Google 登录态，重建容器不掉登录
+      - ./agy-gemini:/root/.gemini
+    networks:
+      - st-internal
+
+  sillytavern:
+    image: ghcr.io/sillytavern/sillytavern:latest
+    container_name: sillytavern
+    restart: unless-stopped
+    ports:
+      - "8888:8000"
+    environment:
+      # 让容器内的 agy-acp 代理插件直接把状态/额度面板转发到桥接容器
+      - AGY_ACP_UPSTREAM=http://agy-acp-bridge:8770
+    volumes:
+      - ./st-config:/home/node/app/config
+      - ./st-data:/home/node/app/data
+      - ./st-plugins:/home/node/app/plugins
+    depends_on:
+      - agy-acp-bridge
+    networks:
+      - st-internal
+
+networks:
+  st-internal:
+    driver: bridge

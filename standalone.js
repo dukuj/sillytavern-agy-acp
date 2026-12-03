@@ -1,4 +1,5 @@
 // 独立宿主机运行入口：适用于 SillyTavern 运行在 Alpine Docker 容器内、agy CLI 安装在 Ubuntu/Debian 宿主机的场景
+import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -12,11 +13,12 @@ import {
 import { createBridgeServer } from './bridge.js';
 import { normalizeRegenerateMode, SessionPool } from './sessions.js';
 
-const PLUGIN_VERSION = '1.2.0';
+const PLUGIN_VERSION = '1.3.0';
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(PLUGIN_DIR, 'agy-acp.log');
 const WORKSPACES_ROOT = path.join(PLUGIN_DIR, 'workspaces');
-const BRIDGE_HOST = '127.0.0.1';
+const IN_DOCKER = process.env.AGY_ACP_IN_DOCKER === '1';
+const BRIDGE_HOST = IN_DOCKER ? (process.env.AGY_ACP_HOST || '0.0.0.0') : '127.0.0.1';
 const BRIDGE_PORT = Number(process.env.AGY_ACP_PORT || 8770);
 const AGY_PATH = process.env.AGY_ACP_BIN || DEFAULT_AGY_PATH;
 const IDLE_MINUTES = Number(process.env.AGY_ACP_IDLE_MINUTES || 30);
@@ -103,9 +105,78 @@ const sessionPool = new SessionPool({
   log,
 });
 
+function readRecentLogEntries(limit = 35) {
+  try {
+    if (!fs.existsSync(LOG_FILE)) return [];
+    const raw = fs.readFileSync(LOG_FILE, 'utf8');
+    const lines = raw.trim().split(/\r?\n/).filter(Boolean).slice(-limit).reverse();
+    return lines.map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return { ts: '', level: 'INFO', event: line };
+      }
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function runDoctorChecks() {
+  const checks = [];
+  const nodeMajor = Number(process.versions.node.split('.')[0] || 0);
+  checks.push({
+    name: 'Node.js 版本',
+    ok: nodeMajor >= 20,
+    level: nodeMajor >= 20 ? 'ok' : 'error',
+    detail: `当前 v${process.versions.node}（要求 >= 20）`,
+  });
+
+  const agyExists = AGY_PATH.includes(path.sep) ? fs.existsSync(AGY_PATH) : true;
+  checks.push({
+    name: 'agy CLI 路径',
+    ok: agyExists,
+    level: agyExists ? 'ok' : 'error',
+    detail: agyExists ? `已定位：${AGY_PATH}` : `未找到文件：${AGY_PATH}`,
+  });
+
+  const quota = await getQuotaSnapshot({ force: false });
+  checks.push({
+    name: 'agy 登录态与官方额度 (/usage)',
+    ok: Boolean(quota?.ok),
+    level: quota?.ok ? 'ok' : 'error',
+    detail: quota?.ok
+      ? `正常（已获取 ${(quota.groups || []).length} 个额度分组）`
+      : `失败：${quota?.error || '请运行 agy 完成登录或检查资格验证'}`,
+  });
+
+  checks.push({
+    name: '可用模型列表 (agy models)',
+    ok: cachedModels.length > 0,
+    level: cachedModels.length > 0 ? 'ok' : 'warn',
+    detail: `已加载 ${cachedModels.length} 个模型`,
+  });
+
+  const stats = sessionPool.getStats();
+  const activeSessions = stats.sessions || [];
+  const hasFork = activeSessions.some((s) => s.supportsSessionFork === true);
+  const hasImg = activeSessions.some((s) => s.supportsImagePrompt === true);
+  checks.push({
+    name: 'ACP 能力探测（图片 / Fork 回滚）',
+    ok: true,
+    level: activeSessions.length > 0 ? 'ok' : 'warn',
+    detail: activeSessions.length > 0
+      ? `活跃会话 ${activeSessions.length} 个 · 图片:${hasImg ? '支持' : '未声明'} · Fork:${hasFork ? '支持' : '未声明'}`
+      : '尚未建立会话（在酒馆发一条消息后自动探测）',
+  });
+
+  return { ok: checks.every((c) => c.ok), checkedAt: new Date().toISOString(), checks };
+}
+
 const bridge = createBridgeServer({
   host: BRIDGE_HOST,
   port: BRIDGE_PORT,
+  allowDockerBind: IN_DOCKER,
   sessionPool,
   getModels: () => cachedModels,
   getRuntimeOptions: () => ({
@@ -116,14 +187,14 @@ const bridge = createBridgeServer({
   adminHandlers: {
     getStatus: () => ({
       plugin: 'agy-acp',
-      mode: 'standalone',
+      mode: IN_DOCKER ? 'docker-bridge' : 'standalone',
       version: PLUGIN_VERSION,
       ok: true,
       running: true,
       startedAt,
       reason: 'ok',
       message: `Standalone bridge listening on http://${BRIDGE_HOST}:${BRIDGE_PORT}`,
-      bridgeUrl: `http://${BRIDGE_HOST}:${BRIDGE_PORT}/v1`,
+      bridgeUrl: `http://${IN_DOCKER ? 'agy-acp-bridge' : BRIDGE_HOST}:${BRIDGE_PORT}/v1`,
       modelsCount: cachedModels.length,
       models: cachedModels,
       config: { ...runtimeConfig },
@@ -136,6 +207,8 @@ const bridge = createBridgeServer({
           }
         : null,
     }),
+    getDoctor: () => runDoctorChecks(),
+    getLogs: ({ limit }) => ({ ok: true, entries: readRecentLogEntries(limit) }),
     getQuota: async ({ force }) => {
       const snapshot = await getQuotaSnapshot({ force });
       return { ...snapshot, tier: sessionPool.latestTier || null };
